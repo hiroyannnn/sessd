@@ -1,0 +1,34 @@
+# Supply-chain policy for sessd (cargo-deny)
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+# Strictly forbid outbound HTTP client crates to preserve zero-egress guarantee.
+deny = [
+    { crate = "reqwest", reason = "sessd must never perform outbound HTTP requests" },
+    { crate = "ureq", reason = "sessd must never perform outbound HTTP requests" },
+    { crate = "surf", reason = "sessd must never perform outbound HTTP requests" },
+    { crate = "isahc", reason = "sessd must never perform outbound HTTP requests" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
