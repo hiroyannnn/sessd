@@ -355,20 +355,26 @@ impl Store {
                 ],
             )?;
 
-            if ev.input_tokens > 0
+            let session = fetch_session_tx(&tx, &session_id)?
+                .expect("session must exist immediately after update");
+
+            let has_tokens = ev.input_tokens > 0
                 || ev.output_tokens > 0
                 || ev.cached_tokens > 0
-                || ev.reasoning_tokens > 0
-                || ev.is_turn_complete
-                || ev.is_error
-            {
+                || ev.reasoning_tokens > 0;
+            let resolved_model = model.as_deref().or(session.model.as_deref());
+
+            // Avoid creating empty `unknown`-model rollup rows for pre-API `user_prompt` turns.
+            if has_tokens || ev.is_error || (ev.is_turn_complete && resolved_model.is_some()) {
                 let day = ev.occurred_at.format("%Y-%m-%d").to_string();
                 let provider = ev
                     .provider_instance
                     .as_deref()
+                    .or(session.provider_instance.as_deref())
                     .or(ev.provider.as_deref())
+                    .or(session.provider.as_deref())
                     .unwrap_or("unknown");
-                let model_key = model.as_deref().unwrap_or("unknown");
+                let model_key = resolved_model.unwrap_or("unknown");
                 tx.execute(
                     r#"
                     INSERT INTO usage_rollups (
@@ -405,8 +411,6 @@ impl Store {
                 )?;
             }
 
-            let session = fetch_session_tx(&tx, &session_id)?
-                .expect("session must exist immediately after update");
             recorded.push((session, ev.clone()));
         }
 

@@ -465,9 +465,18 @@ fn normalize_log_record(
         event_name.contains("error") || attrs.get("success").and_then(attr_as_bool) == Some(false);
 
     // Tool failures increment error_count without marking the whole session as Error.
-    let status = if is_error && !is_tool_event {
+    // Claude's background `generate_session_title` request should not override session status.
+    let query_source = attrs.get("query_source").and_then(attr_as_str);
+    let status = if query_source == Some("generate_session_title") {
+        None
+    } else if is_error && !is_tool_event {
         Some(SessionStatus::Error)
-    } else if event_kind_attr == Some("response.completed") {
+    } else if event_kind_attr == Some("response.completed")
+        || matches!(
+            event_name,
+            "api_request" | "claude_code.api_request" | "gemini_cli.api_response"
+        )
+    {
         Some(SessionStatus::Idle)
     } else {
         Some(SessionStatus::Running)
@@ -614,6 +623,7 @@ fn extract_attrs(arr: Option<&Value>) -> HashMap<String, Value> {
                 | "user.account_uuid"
                 | "organization.id"
                 | "prompt"
+                | "prompt_text"
                 | "user_prompt"
                 | "gen_ai.prompt"
                 | "gen_ai.completion"
@@ -847,5 +857,56 @@ mod tests {
         assert_eq!(ev.cached_tokens, 150);
         assert_eq!(ev.reasoning_tokens, 80);
         assert_eq!(ev.tool_name.as_deref(), Some("read_file"));
+    }
+
+    #[test]
+    fn parses_real_claude_code_2_1_logs_and_drops_prompt_text() {
+        let payload = json!({
+            "resourceLogs": [{
+                "resource": {
+                    "attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}}]
+                },
+                "scopeLogs": [{
+                    "scope": {"name": "com.anthropic.claude_code.events"},
+                    "logRecords": [
+                        {
+                            "timeUnixNano": "1798271871937000000",
+                            "body": {"stringValue": "claude_code.user_prompt"},
+                            "attributes": [
+                                {"key": "session.id", "value": {"stringValue": "cc-sess-1"}},
+                                {"key": "event.name", "value": {"stringValue": "user_prompt"}},
+                                {"key": "event.sequence", "value": {"intValue": 94}},
+                                {"key": "prompt_text", "value": {"stringValue": "secret user prompt"}}
+                            ]
+                        },
+                        {
+                            "timeUnixNano": "1798271877219000000",
+                            "body": {"stringValue": "claude_code.api_request"},
+                            "attributes": [
+                                {"key": "session.id", "value": {"stringValue": "cc-sess-1"}},
+                                {"key": "event.name", "value": {"stringValue": "api_request"}},
+                                {"key": "event.sequence", "value": {"intValue": 98}},
+                                {"key": "model", "value": {"stringValue": "claude-haiku-5-5"}},
+                                {"key": "query_source", "value": {"stringValue": "sdk"}},
+                                {"key": "input_tokens", "value": {"intValue": 2}},
+                                {"key": "output_tokens", "value": {"intValue": 919}},
+                                {"key": "cache_read_tokens", "value": {"intValue": 0}},
+                                {"key": "cache_creation_tokens", "value": {"intValue": 58327}},
+                                {"key": "duration_ms", "value": {"intValue": 5191}}
+                            ]
+                        }
+                    ]
+                }]
+            }]
+        });
+
+        let report = parse_otlp_logs(&payload);
+        assert_eq!(report.events.len(), 2);
+        assert_eq!(report.events[0].status, Some(SessionStatus::Running));
+        assert!(report.events[0].is_turn_complete);
+        assert_eq!(report.events[1].status, Some(SessionStatus::Idle));
+        assert_eq!(report.events[1].input_tokens, 2);
+        assert_eq!(report.events[1].output_tokens, 919);
+        assert_eq!(report.events[1].cached_tokens, 58_327);
     }
 }
