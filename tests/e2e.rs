@@ -5,9 +5,9 @@ use std::sync::atomic::AtomicU64;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::Utc;
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use sessd::mcp::handle_mcp_request;
 use sessd::model::{NormalizedEvent, SessionQuery, SessionStatus, SourceKind};
@@ -82,7 +82,7 @@ async fn e2e_gzip_otlp_ingest_dedups_correlates_v2_t3_and_projects_metadata_only
 
     // 2. Correlate with realistic v2-only T3 Code read-only SQLite fixture
     let t3_path = tmp.path().join("statev2.sqlite");
-    let now_s = Utc::now().to_rfc3339();
+    let now_s = Timestamp::now().to_string();
     let conn = rusqlite::Connection::open(&t3_path).unwrap();
     conn.execute_batch(&format!(
         r#"
@@ -164,7 +164,7 @@ async fn e2e_gzip_otlp_ingest_dedups_correlates_v2_t3_and_projects_metadata_only
         is_turn_complete: true,
         is_error: false,
         summary: Some("internal secret summary".into()),
-        occurred_at: Utc::now(),
+        occurred_at: Timestamp::now(),
     };
     let emit_req = Request::builder()
         .method("POST")

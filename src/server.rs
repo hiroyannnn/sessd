@@ -12,9 +12,9 @@ use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{Duration, Utc};
 use flate2::read::GzDecoder;
 use futures_core::Stream;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -565,7 +565,11 @@ async fn list_sessions(
         source: p.source.as_deref().map(SourceKind::from_str_lossy),
         status: p.status.as_deref().map(SessionStatus::from_str_lossy),
         project: p.project,
-        since: p.hours.map(|h| Utc::now() - Duration::hours(h.max(1))),
+        since: p.hours.map(|h| {
+            Timestamp::now()
+                .checked_sub(SignedDuration::from_hours(h.max(1)))
+                .unwrap_or_else(|_| Timestamp::now())
+        }),
         limit: p.limit.unwrap_or(50),
     };
     let store = state.store.clone();
@@ -658,7 +662,9 @@ async fn get_digest(
     Query(p): Query<DigestParams>,
 ) -> impl IntoResponse {
     let hours = p.hours.unwrap_or(24).clamp(1, 720);
-    let since = Utc::now() - Duration::hours(hours);
+    let since = Timestamp::now()
+        .checked_sub(SignedDuration::from_hours(hours))
+        .unwrap_or_else(|_| Timestamp::now());
     let q = SessionQuery {
         since: Some(since),
         limit: 200,
@@ -668,7 +674,7 @@ async fn get_digest(
     match tokio::task::spawn_blocking(move || store.list_sessions(&q)).await {
         Ok(Ok(sessions)) => {
             let summary = DigestSummary {
-                since: since.to_rfc3339(),
+                since: since.to_string(),
                 total_sessions: sessions.len(),
                 total_turns: sessions.iter().map(|s| s.turn_count).sum(),
                 total_errors: sessions.iter().map(|s| s.error_count).sum(),

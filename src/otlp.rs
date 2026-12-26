@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::model::{NormalizedEvent, SessionStatus, SourceKind};
@@ -403,7 +403,7 @@ fn normalize_log_record(
     attrs: &HashMap<String, Value>,
     res_attrs: &HashMap<String, Value>,
     raw_ts_key: &str,
-    occurred_at: DateTime<Utc>,
+    occurred_at: Timestamp,
 ) -> NormalizedEvent {
     let model = attrs
         .get("model")
@@ -697,7 +697,7 @@ fn extract_timestamp(
     time_ns: Option<&Value>,
     observed_ns: Option<&Value>,
     iso_attr: Option<&Value>,
-) -> DateTime<Utc> {
+) -> Timestamp {
     if let Some(ns) = parse_i64_value(time_ns)
         && ns > 0
     {
@@ -709,20 +709,18 @@ fn extract_timestamp(
         return nanos_to_utc(ns);
     }
     if let Some(s) = iso_attr.and_then(attr_as_str)
-        && let Ok(dt) = DateTime::parse_from_rfc3339(s)
+        && let Ok(ts) = s.parse::<Timestamp>()
     {
-        return dt.with_timezone(&Utc);
+        return ts;
     }
-    Utc::now()
+    Timestamp::now()
 }
 
-fn nanos_to_utc(ns: i64) -> DateTime<Utc> {
+fn nanos_to_utc(ns: i64) -> Timestamp {
     if ns <= 0 {
-        return Utc::now();
+        return Timestamp::now();
     }
-    let secs = ns / 1_000_000_000;
-    let rem = (ns % 1_000_000_000) as u32;
-    DateTime::from_timestamp(secs, rem).unwrap_or_else(Utc::now)
+    Timestamp::from_nanosecond(i128::from(ns)).unwrap_or_else(|_| Timestamp::now())
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Origin of a session or event record.
@@ -97,9 +97,9 @@ pub struct Session {
     pub reasoning_tokens: i64,
     pub turn_count: i64,
     pub error_count: i64,
-    pub started_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub ended_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub ended_at: Option<Timestamp>,
 }
 
 /// Normalized session event (allowlisted; noisy internal spans are dropped).
@@ -118,7 +118,7 @@ pub struct SessionEvent {
     pub cached_tokens: i64,
     pub reasoning_tokens: i64,
     pub summary: Option<String>,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
 }
 
 /// Incoming normalized update produced by OTLP parser or Hook emitter.
@@ -152,7 +152,7 @@ pub struct NormalizedEvent {
     pub is_turn_complete: bool,
     pub is_error: bool,
     pub summary: Option<String>,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
 }
 
 /// Aggregated token & session usage grouped by UTC day / source / provider / model.
@@ -183,7 +183,7 @@ pub struct LiveEvent {
     pub branch: Option<String>,
     pub title: Option<String>,
     pub model: Option<String>,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
 }
 
 /// Query filter for listing sessions.
@@ -192,6 +192,6 @@ pub struct SessionQuery {
     pub source: Option<SourceKind>,
     pub status: Option<SessionStatus>,
     pub project: Option<String>,
-    pub since: Option<DateTime<Utc>>,
+    pub since: Option<Timestamp>,
     pub limit: usize,
 }

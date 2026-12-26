@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OpenFlags, params};
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -32,7 +32,10 @@ pub fn sync_t3_db(
         return Ok(0);
     }
 
-    let cutoff = (Utc::now() - Duration::days(retention_days.max(1))).to_rfc3339();
+    let cutoff = Timestamp::now()
+        .checked_sub(SignedDuration::from_hours(retention_days.max(1) * 24))
+        .unwrap_or_else(|_| Timestamp::now())
+        .to_string();
     let records = read_t3_records(t3_db_path, &cutoff)?;
     // T3 SQLite connection is already closed here.
 
@@ -333,16 +336,14 @@ fn map_t3_provider_to_source(provider: &str) -> SourceKind {
     }
 }
 
-fn parse_ts(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| {
-            if let Ok(ms) = s.parse::<i64>() {
-                DateTime::from_timestamp_millis(ms).unwrap_or_else(Utc::now)
-            } else {
-                Utc::now()
-            }
-        })
+fn parse_ts(s: &str) -> Timestamp {
+    s.parse::<Timestamp>().unwrap_or_else(|_| {
+        if let Ok(ms) = s.parse::<i64>() {
+            Timestamp::from_millisecond(ms).unwrap_or_else(|_| Timestamp::now())
+        } else {
+            Timestamp::now()
+        }
+    })
 }
 
 #[cfg(test)]
@@ -354,7 +355,7 @@ mod tests {
     fn syncs_v2_only_threads_sanitizes_live_feed_and_extracts_lineage_parent() {
         let tmp = tempfile::tempdir().unwrap();
         let t3_path = tmp.path().join("statev2.sqlite");
-        let now_s = Utc::now().to_rfc3339();
+        let now_s = Timestamp::now().to_string();
         let conn = Connection::open(&t3_path).unwrap();
         conn.execute_batch(
             &format!(

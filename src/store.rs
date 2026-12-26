@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
@@ -56,8 +56,8 @@ pub struct T3SessionRecord {
     pub parent_session_id: Option<String>,
     pub t3_thread_id: String,
     pub linked_pr_url: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub started_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 const SCHEMA_SQL: &str = r#"
@@ -202,7 +202,7 @@ impl Store {
         let mut recorded = Vec::with_capacity(events.len());
 
         for ev in events {
-            let ts = ev.occurred_at.to_rfc3339();
+            let ts = ev.occurred_at.to_string();
             let explicit_status = ev.status.or_else(|| {
                 if is_session_end_event(&ev.event_kind) {
                     Some(SessionStatus::Done)
@@ -366,7 +366,7 @@ impl Store {
 
             // Avoid creating empty `unknown`-model rollup rows for pre-API `user_prompt` turns.
             if has_tokens || ev.is_error || (ev.is_turn_complete && resolved_model.is_some()) {
-                let day = ev.occurred_at.format("%Y-%m-%d").to_string();
+                let day = ev.occurred_at.strftime("%Y-%m-%d").to_string();
                 let provider = ev
                     .provider_instance
                     .as_deref()
@@ -430,8 +430,8 @@ impl Store {
         let mut changed_sessions = Vec::new();
 
         for rec in records {
-            let started_s = rec.started_at.to_rfc3339();
-            let updated_s = rec.updated_at.to_rfc3339();
+            let started_s = rec.started_at.to_string();
+            let updated_s = rec.updated_at.to_string();
             let ended_s = (rec.status == SessionStatus::Done).then(|| updated_s.clone());
             let clean_title = rec.title.as_deref().map(|t| sanitize_short_text(t, 160));
             let clean_project = rec.project.as_deref().map(|p| sanitize_short_text(p, 120));
@@ -565,7 +565,7 @@ impl Store {
         let limit = if q.limit == 0 { 50 } else { q.limit.min(500) } as i64;
         let source_s = q.source.map(SourceKind::as_str);
         let status_s = q.status.map(SessionStatus::as_str);
-        let since_s = q.since.map(|d| d.to_rfc3339());
+        let since_s = q.since.map(|d| d.to_string());
 
         let mut stmt = conn.prepare(
             r#"
@@ -665,8 +665,10 @@ impl Store {
 
     pub fn usage_rollups(&self, days: i64) -> Result<Vec<UsageRollup>, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let since_day = (Utc::now() - Duration::days(days.max(1) - 1))
-            .format("%Y-%m-%d")
+        let since_day = Timestamp::now()
+            .checked_sub(SignedDuration::from_hours((days.max(1) - 1) * 24))
+            .unwrap_or_else(|_| Timestamp::now())
+            .strftime("%Y-%m-%d")
             .to_string();
 
         let mut stmt = conn.prepare(
@@ -710,10 +712,11 @@ impl Store {
     pub fn purge_older_than(&self, retention_days: i64) -> Result<usize, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction()?;
-        let cutoff = (Utc::now() - Duration::days(retention_days.max(1))).to_rfc3339();
-        let cutoff_day = (Utc::now() - Duration::days(retention_days.max(1)))
-            .format("%Y-%m-%d")
-            .to_string();
+        let cutoff_ts = Timestamp::now()
+            .checked_sub(SignedDuration::from_hours(retention_days.max(1) * 24))
+            .unwrap_or_else(|_| Timestamp::now());
+        let cutoff = cutoff_ts.to_string();
+        let cutoff_day = cutoff_ts.strftime("%Y-%m-%d").to_string();
         tx.execute(
             "DELETE FROM session_events WHERE occurred_at < ?1",
             params![cutoff],
@@ -816,17 +819,15 @@ fn row_to_session(r: &rusqlite::Row<'_>) -> Result<Session, rusqlite::Error> {
     })
 }
 
-fn parse_ts(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+fn parse_ts(s: &str) -> Timestamp {
+    s.parse::<Timestamp>().unwrap_or_else(|_| Timestamp::now())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_event(id: &str, ts: DateTime<Utc>, status: Option<SessionStatus>) -> NormalizedEvent {
+    fn sample_event(id: &str, ts: Timestamp, status: Option<SessionStatus>) -> NormalizedEvent {
         NormalizedEvent {
             event_id: Some(id.into()),
             session_id: "sess-1".into(),
@@ -861,9 +862,9 @@ mod tests {
     #[test]
     fn dedups_duplicate_event_ids_and_respects_status_timestamp_ordering() {
         let store = Store::open_in_memory().unwrap();
-        let t1 = Utc::now();
-        let t2 = t1 + Duration::seconds(10);
-        let t0 = t1 - Duration::seconds(30);
+        let t1 = Timestamp::now();
+        let t2 = t1.checked_add(SignedDuration::from_secs(10)).unwrap();
+        let t0 = t1.checked_sub(SignedDuration::from_secs(30)).unwrap();
 
         // First record
         let ev1 = sample_event("ev-1", t1, Some(SessionStatus::Done));

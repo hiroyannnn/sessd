@@ -1,6 +1,6 @@
 use std::io::{self, BufRead, Write};
 
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -56,9 +56,9 @@ impl From<Session> for McpSession {
             reasoning_tokens: s.reasoning_tokens,
             turn_count: s.turn_count,
             error_count: s.error_count,
-            started_at: s.started_at.to_rfc3339(),
-            updated_at: s.updated_at.to_rfc3339(),
-            ended_at: s.ended_at.map(|t| t.to_rfc3339()),
+            started_at: s.started_at.to_string(),
+            updated_at: s.updated_at.to_string(),
+            ended_at: s.ended_at.map(|t| t.to_string()),
         }
     }
 }
@@ -93,7 +93,7 @@ impl From<SessionEvent> for McpEvent {
             output_tokens: e.output_tokens,
             cached_tokens: e.cached_tokens,
             reasoning_tokens: e.reasoning_tokens,
-            occurred_at: e.occurred_at.to_rfc3339(),
+            occurred_at: e.occurred_at.to_string(),
         }
     }
 }
@@ -240,10 +240,11 @@ fn handle_tool_call(store: &Store, params: Option<&Value>) -> Result<Value, (i64
                     .get("project")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
-                since: args
-                    .get("hours")
-                    .and_then(Value::as_i64)
-                    .map(|h| Utc::now() - Duration::hours(h.clamp(1, 720))),
+                since: args.get("hours").and_then(Value::as_i64).map(|h| {
+                    Timestamp::now()
+                        .checked_sub(SignedDuration::from_hours(h.clamp(1, 720)))
+                        .unwrap_or_else(|_| Timestamp::now())
+                }),
                 limit: args
                     .get("limit")
                     .and_then(Value::as_u64)
@@ -297,7 +298,9 @@ fn handle_tool_call(store: &Store, params: Option<&Value>) -> Result<Value, (i64
                 .and_then(Value::as_i64)
                 .unwrap_or(24)
                 .clamp(1, 168);
-            let since = Utc::now() - Duration::hours(hours);
+            let since = Timestamp::now()
+                .checked_sub(SignedDuration::from_hours(hours))
+                .unwrap_or_else(|_| Timestamp::now());
             let sessions = store
                 .list_sessions(&SessionQuery {
                     since: Some(since),
@@ -311,7 +314,7 @@ fn handle_tool_call(store: &Store, params: Option<&Value>) -> Result<Value, (i64
             let total_output_tokens: i64 = sessions.iter().map(|s| s.output_tokens).sum();
             let projected: Vec<McpSession> = sessions.into_iter().map(McpSession::from).collect();
             json!({
-                "since": since.to_rfc3339(),
+                "since": since.to_string(),
                 "total_sessions": projected.len(),
                 "total_turns": total_turns,
                 "total_errors": total_errors,

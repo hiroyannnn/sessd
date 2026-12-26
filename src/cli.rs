@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::config::{AppConfig, generate_hex_token};
 use crate::doctor::run_doctor;
@@ -208,7 +208,11 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 source: source.as_deref().map(SourceKind::from_str_lossy),
                 status: status.as_deref().map(SessionStatus::from_str_lossy),
                 project,
-                since: hours.map(|h| Utc::now() - Duration::hours(h.max(1))),
+                since: hours.map(|h| {
+                    Timestamp::now()
+                        .checked_sub(SignedDuration::from_hours(h.max(1)))
+                        .unwrap_or_else(|_| Timestamp::now())
+                }),
                 limit,
             };
             let sessions = store.list_sessions(&q)?;
@@ -291,7 +295,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     for e in evs {
                         println!(
                             "  {}  {:<28} tool={} dur={}ms in={} out={}",
-                            e.occurred_at.format("%H:%M:%S"),
+                            e.occurred_at.strftime("%H:%M:%S"),
                             e.event_kind,
                             e.tool_name.as_deref().unwrap_or("-"),
                             e.duration_ms
@@ -315,7 +319,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 } else if let Ok(ev) = serde_json::from_str::<LiveEvent>(payload) {
                     println!(
                         "[{}] #{:<4} {:<11} {:<7} {:<14} {} ({})",
-                        ev.occurred_at.format("%H:%M:%S"),
+                        ev.occurred_at.strftime("%H:%M:%S"),
                         ev.seq,
                         ev.source.as_str(),
                         ev.status.as_str(),
@@ -366,7 +370,9 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Digest { hours, json } => {
             let store = Store::open(&cfg.db_path)?;
-            let since = Utc::now() - Duration::hours(hours.max(1));
+            let since = Timestamp::now()
+                .checked_sub(SignedDuration::from_hours(hours.max(1)))
+                .unwrap_or_else(|_| Timestamp::now());
             let sessions = store.list_sessions(&SessionQuery {
                 since: Some(since),
                 limit: 200,
@@ -449,7 +455,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 is_turn_complete: turn_complete,
                 is_error: error,
                 summary: None,
-                occurred_at: Utc::now(),
+                occurred_at: Timestamp::now(),
             };
             if send_emit_over_unix(&cfg.socket_path, &ev).await.is_err() {
                 let store = Store::open(&cfg.db_path)?;
