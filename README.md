@@ -32,8 +32,12 @@
 
 ## Quick Start
 
+### Install
+
+Prebuilt binaries (with `SHA256SUMS.txt`) are published on [GitHub Releases](https://github.com/hiroyannnn/sessd/releases), or build from source:
+
 ```bash
-cargo build --release --locked
+cargo install --git https://github.com/hiroyannnn/sessd --locked
 ```
 
 1. Generate your `0600` OTLP bearer token and start the daemon:
