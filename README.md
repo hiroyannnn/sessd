@@ -30,6 +30,12 @@
            SSE Live Feed                 `usage`, `digest`, `doctor`)     Metadata & rollups only
 ```
 
+## Reading usage
+
+- T3 v2 sync reads provider bindings and numeric `turnTokenUsage` fields from the local projections. Completed turns count even when usage is unavailable. Partial measurements include only reported values. A zero can mean missing telemetry.
+- For a matching native session ID, OTLP or hook measurements take precedence over T3 for tokens and turns independently across the session. Different IDs stay separate. The daily report groups usage by UTC day and model.
+- Claude Code OTLP counts user prompts. A prompt without a model appears under `unknown` until a token-bearing API request identifies the model on the same UTC day. Tool-loop requests do not add turns. Claude OTLP reports uncached input separately from cache reads and writes. T3 reports its own input total. Do not add cached tokens to that total.
+
 ## Quick Start
 
 ### Install

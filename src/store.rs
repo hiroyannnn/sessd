@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -39,9 +40,22 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct T3Usage {
+    pub turns: i64,
+    pub input: i64,
+    pub output: i64,
+    pub cached: i64,
+    pub reasoning: i64,
+}
+
+type DailyUsage = BTreeMap<(String, String), T3Usage>;
+
 /// A batch metadata record read from T3 Code's read-only database.
 #[derive(Debug, Clone)]
 pub struct T3SessionRecord {
+    pub provider_session_id: Option<String>,
+    pub usage: Option<DailyUsage>,
     pub session_id: String,
     pub source: SourceKind,
     pub provider: Option<String>,
@@ -49,9 +63,7 @@ pub struct T3SessionRecord {
     pub model: Option<String>,
     pub title: Option<String>,
     pub project: Option<String>,
-    pub repo_path: Option<String>,
     pub branch: Option<String>,
-    pub worktree_path: Option<String>,
     pub status: SessionStatus,
     pub parent_session_id: Option<String>,
     pub t3_thread_id: String,
@@ -119,6 +131,25 @@ CREATE TABLE IF NOT EXISTS session_events (
 
 CREATE INDEX IF NOT EXISTS idx_events_session_time ON session_events(session_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_events_occurred_at ON session_events(occurred_at DESC);
+
+CREATE TABLE IF NOT EXISTS t3_usage (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    day TEXT NOT NULL,
+    model TEXT NOT NULL,
+    turns INTEGER NOT NULL,
+    input INTEGER NOT NULL,
+    output INTEGER NOT NULL,
+    cached INTEGER NOT NULL,
+    reasoning INTEGER NOT NULL,
+    PRIMARY KEY(session_id, day, model)
+);
+
+CREATE TABLE IF NOT EXISTS pending_claude_turns (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    day TEXT NOT NULL,
+    turns INTEGER NOT NULL,
+    PRIMARY KEY(session_id, day)
+);
 
 CREATE TABLE IF NOT EXISTS usage_rollups (
     day TEXT NOT NULL,
@@ -222,7 +253,34 @@ impl Store {
             let model = ev.model.as_deref().map(|s| sanitize_short_text(s, 80));
             let project = ev.project.as_deref().map(|s| sanitize_short_text(s, 120));
             let branch = ev.branch.as_deref().map(|s| sanitize_short_text(s, 120));
-            let session_id = sanitize_short_text(&ev.session_id, 128);
+            let Some(session_id) = crate::security::safe_identifier(&ev.session_id) else {
+                continue;
+            };
+            let provider = ev.provider.as_deref().map(|s| sanitize_short_text(s, 128));
+            let provider_instance = ev
+                .provider_instance
+                .as_deref()
+                .map(|s| sanitize_short_text(s, 128));
+            let parent = ev
+                .parent_session_id
+                .as_deref()
+                .and_then(crate::security::safe_identifier);
+            let thread = ev
+                .t3_thread_id
+                .as_deref()
+                .and_then(crate::security::safe_identifier);
+            let pr = ev
+                .linked_pr_url
+                .as_deref()
+                .and_then(crate::security::safe_pr_url);
+            let event_status = ev
+                .event_status
+                .as_deref()
+                .map(|s| sanitize_short_text(s, 80));
+            let event_id = ev.event_id.as_deref().map(|id| {
+                crate::security::safe_identifier(id)
+                    .unwrap_or_else(|| crate::security::fingerprint_128(&[id]))
+            });
 
             // Ensure parent session row exists first (without mutating counters yet).
             tx.execute(
@@ -242,18 +300,18 @@ impl Store {
                 params![
                     session_id,
                     ev.source.as_str(),
-                    ev.provider,
-                    ev.provider_instance,
+                    provider,
+                    provider_instance,
                     model,
                     title,
                     project,
-                    ev.repo_path,
+                    rusqlite::types::Null,
                     branch,
-                    ev.worktree_path,
+                    rusqlite::types::Null,
                     initial_status.as_str(),
-                    ev.parent_session_id,
-                    ev.t3_thread_id,
-                    ev.linked_pr_url,
+                    parent,
+                    thread,
+                    pr,
                     ts,
                     ended_at_insert,
                 ],
@@ -269,13 +327,13 @@ impl Store {
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                 "#,
                 params![
-                    ev.event_id,
+                    event_id,
                     session_id,
                     ev.source.as_str(),
                     event_kind,
                     model,
                     tool_name,
-                    ev.event_status,
+                    event_status,
                     ev.duration_ms,
                     ev.input_tokens.max(0),
                     ev.output_tokens.max(0),
@@ -292,6 +350,13 @@ impl Store {
             }
 
             let turn_inc = i64::from(ev.is_turn_complete);
+            let has_tokens = ev.input_tokens > 0
+                || ev.output_tokens > 0
+                || ev.cached_tokens > 0
+                || ev.reasoning_tokens > 0;
+            if has_tokens || ev.is_turn_complete {
+                reconcile_usage(&tx, &session_id, None, has_tokens, ev.is_turn_complete)?;
+            }
             let err_inc = i64::from(ev.is_error);
             let status_update = explicit_status.map(SessionStatus::as_str);
 
@@ -300,14 +365,14 @@ impl Store {
                 r#"
                 UPDATE sessions SET
                     source = CASE WHEN source = 'unknown' THEN ?2 ELSE source END,
-                    provider = COALESCE(?3, provider),
-                    provider_instance = COALESCE(?4, provider_instance),
+                    provider = CASE WHEN source IN ('unknown', ?2) THEN COALESCE(?3, provider) ELSE provider END,
+                    provider_instance = CASE WHEN source IN ('unknown', ?2) THEN COALESCE(?4, provider_instance) ELSE provider_instance END,
                     model = COALESCE(?5, model),
                     title = COALESCE(?6, title),
                     project = COALESCE(?7, project),
-                    repo_path = COALESCE(?8, repo_path),
+                    repo_path = ?8,
                     branch = COALESCE(?9, branch),
-                    worktree_path = COALESCE(?10, worktree_path),
+                    worktree_path = ?10,
                     status = CASE
                         WHEN ?11 IS NOT NULL AND ?20 >= updated_at THEN ?11
                         ELSE status
@@ -333,18 +398,18 @@ impl Store {
                 params![
                     session_id,
                     ev.source.as_str(),
-                    ev.provider,
-                    ev.provider_instance,
+                    provider,
+                    provider_instance,
                     model,
                     title,
                     project,
-                    ev.repo_path,
+                    rusqlite::types::Null,
                     branch,
-                    ev.worktree_path,
+                    rusqlite::types::Null,
                     status_update,
-                    ev.parent_session_id,
-                    ev.t3_thread_id,
-                    ev.linked_pr_url,
+                    parent,
+                    thread,
+                    pr,
                     ev.input_tokens.max(0),
                     ev.output_tokens.max(0),
                     ev.cached_tokens.max(0),
@@ -358,20 +423,47 @@ impl Store {
             let session = fetch_session_tx(&tx, &session_id)?
                 .expect("session must exist immediately after update");
 
-            let has_tokens = ev.input_tokens > 0
-                || ev.output_tokens > 0
-                || ev.cached_tokens > 0
-                || ev.reasoning_tokens > 0;
             let resolved_model = model.as_deref().or(session.model.as_deref());
 
-            // Avoid creating empty `unknown`-model rollup rows for pre-API `user_prompt` turns.
-            if has_tokens || ev.is_error || (ev.is_turn_complete && resolved_model.is_some()) {
-                let day = ev.occurred_at.strftime("%Y-%m-%d").to_string();
-                let provider = ev
-                    .provider_instance
+            let day = ev.occurred_at.strftime("%Y-%m-%d").to_string();
+            let mut rollup_turns = turn_inc;
+            if ev.source == SourceKind::ClaudeCode {
+                if ev.is_turn_complete
+                    && model.is_none()
+                    && matches!(
+                        event_kind.as_str(),
+                        "user_prompt" | "claude_code.user_prompt"
+                    )
+                {
+                    tx.execute(
+                        "INSERT INTO pending_claude_turns VALUES (?1, ?2, 1)
+                         ON CONFLICT(session_id, day) DO UPDATE SET turns = turns + 1",
+                        params![session_id, day],
+                    )?;
+                    rollup_turns = 0;
+                } else if model.is_some()
+                    && has_tokens
+                    && matches!(
+                        event_kind.as_str(),
+                        "api_request" | "claude_code.api_request"
+                    )
+                {
+                    let pending = tx
+                        .query_row(
+                            "DELETE FROM pending_claude_turns
+                         WHERE session_id=?1 AND day=?2 RETURNING turns",
+                            params![session_id, day],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()?;
+                    rollup_turns += pending.unwrap_or_default();
+                }
+            }
+            if has_tokens || ev.is_error || (rollup_turns > 0 && resolved_model.is_some()) {
+                let provider = provider_instance
                     .as_deref()
                     .or(session.provider_instance.as_deref())
-                    .or(ev.provider.as_deref())
+                    .or(provider.as_deref())
                     .or(session.provider.as_deref())
                     .unwrap_or("unknown");
                 let model_key = resolved_model.unwrap_or("unknown");
@@ -394,7 +486,7 @@ impl Store {
                         ev.source.as_str(),
                         provider,
                         model_key,
-                        turn_inc,
+                        rollup_turns,
                         err_inc,
                         ev.input_tokens.max(0),
                         ev.output_tokens.max(0),
@@ -437,52 +529,42 @@ impl Store {
             let clean_project = rec.project.as_deref().map(|p| sanitize_short_text(p, 120));
             let clean_branch = rec.branch.as_deref().map(|b| sanitize_short_text(b, 120));
 
-            // Coalesce placeholder `t3:<thread_id>` row if we now know the native CLI session_id.
-            let placeholder_id = format!("t3:{}", rec.t3_thread_id);
-            if rec.session_id != placeholder_id {
-                let placeholder_exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1)",
-                    params![placeholder_id],
-                    |r| r.get(0),
+            // Only retire proven metadata-only aliases. A shared provider session
+            // (e.g. a Codex pool) cannot identify a native conversation by itself.
+            let placeholder = format!("t3:{}", rec.t3_thread_id);
+            if rec.session_id != placeholder {
+                tx.execute(
+                    "DELETE FROM sessions WHERE t3_thread_id=?1 AND session_id IN (?2, ?3)
+                     AND session_id<>?4 AND t3_updated_at IS NOT NULL
+                     AND input_tokens=0 AND output_tokens=0 AND cached_tokens=0
+                     AND reasoning_tokens=0 AND turn_count=0 AND error_count=0
+                     AND NOT EXISTS (SELECT 1 FROM session_events e WHERE e.session_id=sessions.session_id)",
+                    params![rec.t3_thread_id,placeholder,rec.provider_session_id,rec.session_id],
                 )?;
-                if placeholder_exists {
-                    let target_exists: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1)",
-                        params![rec.session_id],
-                        |r| r.get(0),
-                    )?;
-                    if target_exists {
-                        // Migrate any events from placeholder to native row, then drop placeholder.
-                        tx.execute(
-                            "UPDATE session_events SET session_id = ?1 WHERE session_id = ?2",
-                            params![rec.session_id, placeholder_id],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM sessions WHERE session_id = ?1",
-                            params![placeholder_id],
-                        )?;
-                    } else {
-                        // Safe rename when target doesn't exist yet (no events conflict).
-                        tx.execute(
-                            "UPDATE sessions SET session_id = ?1 WHERE session_id = ?2",
-                            params![rec.session_id, placeholder_id],
-                        )?;
-                    }
-                }
             }
-
-            // Compare against dedicated `t3_updated_at` so OTLP timestamps don't cause perpetual churn.
-            let prev_t3_updated: Option<String> = tx
-                .query_row(
-                    "SELECT t3_updated_at FROM sessions WHERE session_id = ?1",
-                    params![rec.session_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-
-            let changed = prev_t3_updated.as_deref() != Some(updated_s.as_str());
-            if !changed {
+            let unchanged: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id=?1 AND t3_updated_at=?2
+                    AND source=?3 AND provider IS COALESCE(?4,provider)
+                    AND provider_instance IS COALESCE(?5,provider_instance)
+                    AND (updated_at > ?2 OR status=?6)
+                    AND repo_path IS NULL AND worktree_path IS NULL)",
+                params![
+                    rec.session_id,
+                    updated_s,
+                    rec.source.as_str(),
+                    rec.provider,
+                    rec.provider_instance,
+                    rec.status.as_str()
+                ],
+                |r| r.get(0),
+            )?;
+            if unchanged {
+                if let Some(usage) = &rec.usage
+                    && reconcile_usage(&tx, &rec.session_id, Some(usage), false, false)?
+                    && let Some(session) = fetch_session_tx(&tx, &rec.session_id)?
+                {
+                    changed_sessions.push(session);
+                }
                 continue;
             }
 
@@ -500,14 +582,15 @@ impl Store {
                     ?15, ?16, ?17, ?16
                 )
                 ON CONFLICT(session_id) DO UPDATE SET
+                    source = excluded.source,
                     provider = COALESCE(excluded.provider, sessions.provider),
                     provider_instance = COALESCE(excluded.provider_instance, sessions.provider_instance),
                     model = COALESCE(excluded.model, sessions.model),
                     title = COALESCE(excluded.title, sessions.title),
                     project = COALESCE(excluded.project, sessions.project),
-                    repo_path = COALESCE(excluded.repo_path, sessions.repo_path),
+                    repo_path = NULL,
                     branch = COALESCE(excluded.branch, sessions.branch),
-                    worktree_path = COALESCE(excluded.worktree_path, sessions.worktree_path),
+                    worktree_path = NULL,
                     status = CASE
                         WHEN excluded.updated_at >= sessions.updated_at THEN excluded.status
                         ELSE sessions.status
@@ -538,9 +621,9 @@ impl Store {
                     rec.model,
                     clean_title,
                     clean_project,
-                    rec.repo_path,
+                    rusqlite::types::Null,
                     clean_branch,
-                    rec.worktree_path,
+                    rusqlite::types::Null,
                     rec.status.as_str(),
                     rec.parent_session_id,
                     rec.t3_thread_id,
@@ -551,6 +634,9 @@ impl Store {
                 ],
             )?;
 
+            if let Some(usage) = &rec.usage {
+                reconcile_usage(&tx, &rec.session_id, Some(usage), false, false)?;
+            }
             if let Some(session) = fetch_session_tx(&tx, &rec.session_id)? {
                 changed_sessions.push(session);
             }
@@ -611,7 +697,7 @@ impl Store {
                        turn_count, error_count, started_at, updated_at, ended_at
                 FROM sessions
                 WHERE session_id = ?1 OR t3_thread_id = ?1
-                ORDER BY CASE WHEN session_id = ?1 THEN 0 ELSE 1 END, updated_at DESC
+                ORDER BY CASE WHEN session_id = ?1 THEN 0 ELSE 1 END, updated_at DESC, status = 'done'
                 LIMIT 1
                 "#,
                 params![session_id],
@@ -671,21 +757,38 @@ impl Store {
             .strftime("%Y-%m-%d")
             .to_string();
 
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT r.day, r.source, r.provider, r.model,
-                   (SELECT COUNT(*) FROM usage_sessions us
-                     WHERE us.day = r.day
-                       AND us.source = r.source
-                       AND us.provider = r.provider
-                       AND us.model = r.model) AS session_count,
-                   r.turn_count, r.error_count,
-                   r.input_tokens, r.output_tokens, r.cached_tokens, r.reasoning_tokens
-            FROM usage_rollups r
-            WHERE r.day >= ?1
-            ORDER BY r.day DESC, (r.input_tokens + r.output_tokens) DESC
-            "#,
+        // Read-only clients may open a ledger created by an older daemon.
+        let has_t3: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='t3_usage')",
+            [],
+            |r| r.get(0),
         )?;
+        let extra = if has_t3 {
+            "UNION ALL SELECT u.day, s.source, COALESCE(s.provider_instance,s.provider,'unknown'),
+                u.model, u.turns, 0, u.input, u.output, u.cached, u.reasoning, u.session_id
+             FROM t3_usage u JOIN sessions s USING(session_id) WHERE u.day >= ?1
+             UNION ALL SELECT p.day, s.source, COALESCE(s.provider_instance,s.provider,'unknown'),
+                'unknown',p.turns,0,0,0,0,0,p.session_id
+             FROM pending_claude_turns p JOIN sessions s USING(session_id) WHERE p.day >= ?1"
+        } else {
+            ""
+        };
+        let mut stmt = conn.prepare(&format!(
+            r#"WITH totals AS (
+                SELECT day,source,provider,model,turn_count,error_count,input_tokens,output_tokens,
+                    cached_tokens,reasoning_tokens,NULL AS session_id FROM usage_rollups WHERE day>=?1
+                {extra}
+            ), ids AS (
+                SELECT * FROM usage_sessions WHERE day>=?1
+                UNION SELECT day,source,provider,model,session_id FROM totals WHERE session_id IS NOT NULL
+            ), counts AS (
+                SELECT day,source,provider,model,COUNT(*) AS n FROM ids GROUP BY 1,2,3,4
+            )
+            SELECT day,source,provider,model,COALESCE(n,0),SUM(turn_count),SUM(error_count),
+                SUM(input_tokens),SUM(output_tokens),SUM(cached_tokens),SUM(reasoning_tokens)
+            FROM totals LEFT JOIN counts USING(day,source,provider,model)
+            GROUP BY 1,2,3,4 ORDER BY day DESC, SUM(input_tokens)+SUM(output_tokens) DESC"#
+        ))?;
         let rows = stmt.query_map(params![since_day], |r| {
             Ok(UsageRollup {
                 day: r.get(0)?,
@@ -721,6 +824,22 @@ impl Store {
             "DELETE FROM session_events WHERE occurred_at < ?1",
             params![cutoff],
         )?;
+        tx.execute(
+            "DELETE FROM pending_claude_turns WHERE day < ?1",
+            [&cutoff_day],
+        )?;
+        tx.execute(
+            "UPDATE sessions AS s SET
+                turn_count=turn_count-old.turns, input_tokens=input_tokens-old.input,
+                output_tokens=output_tokens-old.output, cached_tokens=cached_tokens-old.cached,
+                reasoning_tokens=reasoning_tokens-old.reasoning
+             FROM (SELECT session_id,SUM(turns) turns,SUM(input) input,SUM(output) output,
+                          SUM(cached) cached,SUM(reasoning) reasoning
+                   FROM t3_usage WHERE day < ?1 GROUP BY session_id) old
+             WHERE s.session_id=old.session_id",
+            [&cutoff_day],
+        )?;
+        tx.execute("DELETE FROM t3_usage WHERE day < ?1", [&cutoff_day])?;
         let deleted = tx.execute(
             "DELETE FROM sessions WHERE updated_at < ?1",
             params![cutoff],
@@ -736,6 +855,114 @@ impl Store {
         tx.commit()?;
         Ok(deleted)
     }
+}
+
+// Session counters include the current T3 fallback. Remove its previous contribution
+// before deciding which dimensions have independent OTLP/hook measurements.
+fn reconcile_usage(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    snapshot: Option<&DailyUsage>,
+    incoming_tokens: bool,
+    incoming_turn: bool,
+) -> rusqlite::Result<bool> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT day,model,turns,input,output,cached,reasoning FROM t3_usage WHERE session_id=?1",
+    )?;
+    let previous = stmt
+        .query_map([id], |r| {
+            Ok((
+                (r.get(0)?, r.get(1)?),
+                T3Usage {
+                    turns: r.get(2)?,
+                    input: r.get(3)?,
+                    output: r.get(4)?,
+                    cached: r.get(5)?,
+                    reasoning: r.get(6)?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<DailyUsage>>()?;
+    if snapshot == Some(&previous) || (previous.is_empty() && snapshot.is_none()) {
+        return Ok(false);
+    }
+    let mut base = tx.query_row(
+        "SELECT turn_count,input_tokens,output_tokens,cached_tokens,reasoning_tokens
+         FROM sessions WHERE session_id=?1",
+        [id],
+        |r| {
+            Ok(T3Usage {
+                turns: r.get(0)?,
+                input: r.get(1)?,
+                output: r.get(2)?,
+                cached: r.get(3)?,
+                reasoning: r.get(4)?,
+            })
+        },
+    )?;
+    for u in previous.values() {
+        base.turns -= u.turns;
+        base.input -= u.input;
+        base.output -= u.output;
+        base.cached -= u.cached;
+        base.reasoning -= u.reasoning;
+    }
+    let tokens = incoming_tokens
+        || base.input > 0
+        || base.output > 0
+        || base.cached > 0
+        || base.reasoning > 0;
+    let turns = incoming_turn || base.turns > 0;
+    let mut next = snapshot.unwrap_or(&previous).clone();
+    next.retain(|_, u| {
+        if tokens {
+            *u = T3Usage {
+                turns: u.turns,
+                ..Default::default()
+            };
+        }
+        if turns {
+            u.turns = 0;
+        }
+        *u != T3Usage::default()
+    });
+    if next == previous {
+        return Ok(false);
+    }
+    tx.execute("DELETE FROM t3_usage WHERE session_id=?1", [id])?;
+    for ((day, model), u) in next {
+        tx.execute(
+            "INSERT INTO t3_usage VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                id,
+                day,
+                model,
+                u.turns,
+                u.input,
+                u.output,
+                u.cached,
+                u.reasoning
+            ],
+        )?;
+        base.turns += u.turns;
+        base.input = base.input.saturating_add(u.input);
+        base.output = base.output.saturating_add(u.output);
+        base.cached = base.cached.saturating_add(u.cached);
+        base.reasoning = base.reasoning.saturating_add(u.reasoning);
+    }
+    tx.execute(
+        "UPDATE sessions SET turn_count=?2,input_tokens=?3,output_tokens=?4,
+                cached_tokens=?5,reasoning_tokens=?6 WHERE session_id=?1",
+        params![
+            id,
+            base.turns,
+            base.input,
+            base.output,
+            base.cached,
+            base.reasoning
+        ],
+    )?;
+    Ok(true)
 }
 
 fn migrate_additive_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -895,5 +1122,160 @@ mod tests {
         let rollups = store.usage_rollups(7).unwrap();
         assert_eq!(rollups.len(), 1);
         assert_eq!(rollups[0].session_count, 1);
+    }
+
+    #[test]
+    fn first_claude_prompt_is_attributed_once_to_the_request_model() {
+        let store = Store::open_in_memory().unwrap();
+        let mut prompt = sample_event("prompt", Timestamp::now(), None);
+        prompt.source = SourceKind::ClaudeCode;
+        prompt.event_kind = "user_prompt".into();
+        prompt.provider = Some("anthropic".into());
+        prompt.provider_instance = None;
+        prompt.input_tokens = 0;
+        prompt.output_tokens = 0;
+        prompt.model = None;
+        let mut request = prompt.clone();
+        request.event_id = Some("api".into());
+        request.event_kind = "api_request".into();
+        request.model = Some("opus".into());
+        request.output_tokens = 10;
+        request.is_turn_complete = false;
+        let mut tool_loop = request.clone();
+        tool_loop.event_id = Some("api2".into());
+        let mut title = request.clone();
+        title.event_kind = "api_request.title".into();
+        title.event_id = Some("title".into());
+        title.model = Some("small".into());
+        store
+            .record_events(&[prompt.clone(), prompt, title])
+            .unwrap();
+        let pending = store.usage_rollups(1).unwrap();
+        assert!(
+            pending
+                .iter()
+                .any(|u| u.model == "unknown" && u.turn_count == 1)
+        );
+        store.record_events(&[request, tool_loop]).unwrap();
+        let usage = store.usage_rollups(1).unwrap();
+        assert_eq!(usage.len(), 2);
+        let opus = usage.iter().find(|u| u.model == "opus").unwrap();
+        assert_eq!((opus.turn_count, opus.output_tokens), (1, 20));
+        assert_eq!(usage.iter().map(|u| u.turn_count).sum::<i64>(), 1);
+        let s = store.get_session("sess-1", 10).unwrap().unwrap().0;
+        assert!(s.repo_path.is_none());
+        assert_eq!(s.turn_count, 1);
+    }
+
+    fn t3_sample(now: Timestamp) -> T3SessionRecord {
+        let day = now.strftime("%Y-%m-%d").to_string();
+        T3SessionRecord {
+            session_id: "sess-1".into(),
+            source: SourceKind::Codex,
+            provider: Some("codex".into()),
+            provider_instance: Some("codex".into()),
+            provider_session_id: Some("provider-session:test".into()),
+            model: Some("gpt-6.3-astra".into()),
+            title: None,
+            project: None,
+            branch: None,
+            status: SessionStatus::Idle,
+            parent_session_id: None,
+            t3_thread_id: "thread".into(),
+            linked_pr_url: None,
+            started_at: now,
+            updated_at: now,
+            usage: Some(BTreeMap::from([(
+                (day, "gpt-6.3-astra".into()),
+                T3Usage {
+                    turns: 2,
+                    input: 400,
+                    output: 80,
+                    cached: 60,
+                    reasoning: 10,
+                },
+            )])),
+        }
+    }
+
+    #[test]
+    fn otlp_and_t3_never_sum_overlapping_usage_in_either_order() {
+        for t3_first in [false, true] {
+            let now = Timestamp::now();
+            let store = Store::open_in_memory().unwrap();
+            let records = [t3_sample(now)];
+            if t3_first {
+                store.apply_t3_batch(&records).unwrap();
+            }
+            let mut ev = sample_event("api", now, None);
+            ev.is_turn_complete = false;
+            store.record_event(&ev).unwrap();
+            store.apply_t3_batch(&records).unwrap();
+            let s = store.get_session("sess-1", 10).unwrap().unwrap().0;
+            assert_eq!(
+                (s.turn_count, s.input_tokens, s.cached_tokens),
+                (2, 1000, 0)
+            );
+            let rows = store.usage_rollups(1).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (
+                    rows[0].session_count,
+                    rows[0].turn_count,
+                    rows[0].input_tokens
+                ),
+                (1, 2, 1000)
+            );
+
+            let mut turn = sample_event("turn", now, None);
+            turn.input_tokens = 0;
+            turn.output_tokens = 0;
+            store.record_event(&turn).unwrap();
+            store.apply_t3_batch(&records).unwrap();
+            assert!(store.apply_t3_batch(&records).unwrap().is_empty());
+            let s = store.get_session("sess-1", 10).unwrap().unwrap().0;
+            assert_eq!((s.turn_count, s.input_tokens), (1, 1000));
+            let rows = store.usage_rollups(1).unwrap();
+            assert_eq!(
+                (
+                    rows[0].session_count,
+                    rows[0].turn_count,
+                    rows[0].input_tokens
+                ),
+                (1, 1, 1000)
+            );
+        }
+    }
+
+    #[test]
+    fn retention_removes_only_expired_fallback_and_preserves_event_backed_aliases() {
+        let now = Timestamp::now();
+        let store = Store::open_in_memory().unwrap();
+        let mut alias = t3_sample(now);
+        alias.session_id = "provider-session:test".into();
+        alias.usage = None;
+        store.apply_t3_batch(&[alias]).unwrap();
+        let mut ev = sample_event("event", now, None);
+        ev.session_id = "provider-session:test".into();
+        store.record_event(&ev).unwrap();
+        let mut native = t3_sample(now);
+        native.usage.as_mut().unwrap().insert(
+            ("2000-01-01".into(), "older".into()),
+            T3Usage {
+                turns: 3,
+                input: 500,
+                ..Default::default()
+            },
+        );
+        store.apply_t3_batch(&[native]).unwrap();
+        store.purge_older_than(7).unwrap();
+        let (alias, events) = store
+            .get_session("provider-session:test", 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!((events.len(), alias.input_tokens), (1, 1000));
+        let s = store.get_session("sess-1", 1).unwrap().unwrap().0;
+        assert_eq!((s.turn_count, s.input_tokens), (2, 400));
+        assert!(store.apply_t3_batch(&[t3_sample(now)]).unwrap().is_empty());
     }
 }

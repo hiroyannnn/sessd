@@ -193,10 +193,7 @@ pub fn parse_otlp_traces(payload: &Value) -> ParseReport {
                         .get("sessd.project")
                         .and_then(attr_as_str)
                         .map(ToOwned::to_owned),
-                    repo_path: res_attrs
-                        .get("sessd.repo_path")
-                        .and_then(attr_as_str)
-                        .map(ToOwned::to_owned),
+                    repo_path: None,
                     branch: res_attrs
                         .get("sessd.branch")
                         .and_then(attr_as_str)
@@ -310,10 +307,7 @@ pub fn parse_otlp_metrics(payload: &Value) -> ParseReport {
                             .get("sessd.project")
                             .and_then(attr_as_str)
                             .map(ToOwned::to_owned),
-                        repo_path: res_attrs
-                            .get("sessd.repo_path")
-                            .and_then(attr_as_str)
-                            .map(ToOwned::to_owned),
+                        repo_path: None,
                         branch: res_attrs
                             .get("sessd.branch")
                             .and_then(attr_as_str)
@@ -426,6 +420,7 @@ fn normalize_log_record(
         .get("cached_token_count")
         .or_else(|| attrs.get("cached_content_token_count"))
         .or_else(|| attrs.get("cache_read_tokens"))
+        .or_else(|| attrs.get("cache_read_input_tokens"))
         .and_then(attr_as_i64)
         .unwrap_or(0);
     let cache_create = attrs
@@ -504,6 +499,13 @@ fn normalize_log_record(
         &tok_s,
     ]);
 
+    // Keep the existing dedup key when classifying background requests.
+    let event_kind = if query_source == Some("generate_session_title") {
+        format!("{event_name}.title")
+    } else {
+        event_kind
+    };
+
     let summary = if is_error {
         attrs
             .get("error_class")
@@ -531,10 +533,7 @@ fn normalize_log_record(
             .get("sessd.project")
             .and_then(attr_as_str)
             .map(ToOwned::to_owned),
-        repo_path: res_attrs
-            .get("sessd.repo_path")
-            .and_then(attr_as_str)
-            .map(ToOwned::to_owned),
+        repo_path: None,
         branch: res_attrs
             .get("sessd.branch")
             .and_then(attr_as_str)
@@ -618,6 +617,8 @@ fn extract_attrs(arr: Option<&Value>) -> HashMap<String, Value> {
         if matches!(
             key,
             "user.email"
+                | "sessd.repo_path"
+                | "sessd.worktree_path"
                 | "user.id"
                 | "user.account_id"
                 | "user.account_uuid"
