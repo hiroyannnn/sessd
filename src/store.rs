@@ -182,9 +182,10 @@ impl Store {
         }
         // Pre-create with 0600 before SQLite opens it so DB and WAL siblings start tight.
         ensure_private_file_exists(path)?;
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_additive_columns(&conn)?;
+        backfill_claude_turns(&mut conn)?;
         set_file_mode_0600(path)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -773,13 +774,19 @@ impl Store {
         } else {
             ""
         };
+        // Normalize before grouping both counters and distinct session IDs.
+        let provider_key = "CASE WHEN source='claude_code' AND provider='claudeAgent'
+                            THEN 'anthropic' ELSE provider END";
         let mut stmt = conn.prepare(&format!(
-            r#"WITH totals AS (
+            r#"WITH raw AS (
                 SELECT day,source,provider,model,turn_count,error_count,input_tokens,output_tokens,
                     cached_tokens,reasoning_tokens,NULL AS session_id FROM usage_rollups WHERE day>=?1
                 {extra}
+            ), totals AS (
+                SELECT day,source,{provider_key} AS provider,model,turn_count,error_count,
+                    input_tokens,output_tokens,cached_tokens,reasoning_tokens,session_id FROM raw
             ), ids AS (
-                SELECT * FROM usage_sessions WHERE day>=?1
+                SELECT day,source,{provider_key} AS provider,model,session_id FROM usage_sessions WHERE day>=?1
                 UNION SELECT day,source,provider,model,session_id FROM totals WHERE session_id IS NOT NULL
             ), counts AS (
                 SELECT day,source,provider,model,COUNT(*) AS n FROM ids GROUP BY 1,2,3,4
@@ -963,6 +970,59 @@ fn reconcile_usage(
         ],
     )?;
     Ok(true)
+}
+
+fn backfill_claude_turns(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == 0 {
+        // Legacy ingest credited a prompt to the last known model in insertion order.
+        // Only prompts before the first model can be missing. Retention may have
+        // removed evidence, so reject days that would exceed the surviving prompts.
+        tx.execute_batch(
+            r#"WITH prompts AS (
+                SELECT e.id, e.session_id, date(e.occurred_at) AS day, e.model
+                FROM session_events e JOIN sessions s USING(session_id)
+                WHERE e.source='claude_code' AND s.source='claude_code'
+                  AND s.provider='anthropic' AND s.provider_instance IS NULL
+                  AND e.event_kind IN ('user_prompt','claude_code.user_prompt')
+            ), candidates AS (
+                SELECT p.day, (
+                    SELECT a.model FROM session_events a
+                    WHERE a.session_id=p.session_id AND a.source='claude_code'
+                      AND a.event_kind IN ('api_request','claude_code.api_request')
+                      AND a.id>p.id AND date(a.occurred_at)=p.day AND a.model<>''
+                    ORDER BY a.id LIMIT 1
+                ) AS model
+                FROM prompts p
+                WHERE p.model IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM session_events prev
+                    WHERE prev.session_id=p.session_id AND prev.id<p.id AND prev.model IS NOT NULL
+                ) AND NOT EXISTS (
+                    SELECT 1 FROM pending_claude_turns w
+                    WHERE w.session_id=p.session_id AND w.day=p.day
+                )
+            ), deficits AS (
+                SELECT day, count(*) - (
+                    SELECT COALESCE(sum(turn_count),0) FROM usage_rollups r
+                    WHERE r.day=p.day AND r.source='claude_code' AND r.provider='anthropic'
+                ) - (
+                    SELECT COALESCE(sum(w.turns),0) FROM pending_claude_turns w
+                    JOIN sessions s USING(session_id)
+                    WHERE w.day=p.day AND s.provider='anthropic' AND s.provider_instance IS NULL
+                ) AS missing FROM prompts p GROUP BY day
+            ), repairs AS (
+                SELECT day, model, count(*) AS turns FROM candidates
+                WHERE model IS NOT NULL GROUP BY day, model
+            )
+            UPDATE usage_rollups AS r SET turn_count=r.turn_count+f.turns
+            FROM repairs f JOIN deficits d USING(day)
+            WHERE r.source='claude_code' AND r.provider='anthropic'
+              AND r.day=f.day AND r.model=f.model
+              AND d.missing >= (SELECT sum(turns) FROM repairs WHERE day=f.day);
+            PRAGMA user_version=1;"#,
+        )?;
+    }
+    tx.commit()
 }
 
 fn migrate_additive_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -1277,5 +1337,110 @@ mod tests {
         let s = store.get_session("sess-1", 1).unwrap().unwrap().0;
         assert_eq!((s.turn_count, s.input_tokens), (2, 400));
         assert!(store.apply_t3_batch(&[t3_sample(now)]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_claude_turns_are_repaired_once_without_recounting_prior_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(SCHEMA_SQL).unwrap();
+        db.execute_batch(
+            r#"
+            INSERT INTO sessions(session_id,source,provider,status,started_at,updated_at,turn_count)
+                VALUES ('cli','claude_code','anthropic','idle','2027-01-01','2027-01-02',3),
+                       ('other','claude_code','anthropic','idle','2027-01-01','2027-01-02',1);
+            INSERT INTO session_events(session_id,source,event_kind,model,occurred_at) VALUES
+                ('cli','claude_code','user_prompt',NULL,'2027-01-01T01:00:00Z'),
+                ('cli','claude_code','claude_code.user_prompt',NULL,'2027-01-01T01:00:01Z'),
+                ('other','claude_code','api_request','small','2027-01-01T01:00:02Z'),
+                ('cli','claude_code','claude_code.api_request','opus','2027-01-01T01:00:03Z'),
+                ('cli','claude_code','api_request','small','2027-01-01T01:00:04Z'),
+                ('cli','claude_code','user_prompt',NULL,'2027-01-01T01:00:05Z'),
+                ('cli','claude_code','api_request','opus','2027-01-01T01:00:06Z'),
+                ('other','claude_code','user_prompt',NULL,'2027-01-01T23:59:59Z'),
+                ('other','claude_code','api_request','opus','2027-01-02T00:00:01Z');
+            INSERT INTO usage_rollups(day,source,provider,model,turn_count,input_tokens) VALUES
+                ('2027-01-01','claude_code','anthropic','opus',0,100),
+                ('2027-01-01','claude_code','anthropic','small',2,20),
+                ('2027-01-02','claude_code','anthropic','opus',0,12);
+        "#,
+        )
+        .unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            let conn = store.conn.lock().unwrap();
+            let rows = conn
+                .prepare("SELECT turn_count,input_tokens FROM usage_rollups ORDER BY day,model")
+                .unwrap()
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(rows, [(2, 100), (2, 20), (0, 12)]);
+            assert_eq!(
+                conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn claude_daily_provider_combines_instances_and_deduplicates_session_ids() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Timestamp::now();
+        let mut t3 = t3_sample(now);
+        t3.source = SourceKind::ClaudeCode;
+        t3.provider = Some("claudeAgent".into());
+        t3.provider_instance = t3.provider.clone();
+        store.apply_t3_batch(&[t3]).unwrap();
+        let mut cli = sample_event("direct", now, None);
+        cli.session_id = "separate".into();
+        cli.source = SourceKind::ClaudeCode;
+        cli.provider = Some("anthropic".into());
+        cli.provider_instance = None;
+        store.record_event(&cli).unwrap();
+        let snapshot = store.usage_rollups(1).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].provider, "anthropic");
+        assert_eq!((snapshot[0].session_count, snapshot[0].turn_count), (2, 3));
+        cli.session_id = "sess-1".into();
+        cli.event_id = Some("same".into());
+        cli.is_turn_complete = false;
+        store.record_event(&cli).unwrap();
+        let snapshot = store.usage_rollups(1).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(
+            (snapshot[0].session_count, snapshot[0].input_tokens),
+            (2, 2000)
+        );
+        let s = store.get_session("sess-1", 1).unwrap().unwrap().0;
+        assert_eq!(s.provider_instance.as_deref(), Some("claudeAgent"));
+    }
+
+    #[test]
+    fn shared_codex_alias_is_retired_only_for_its_own_native_thread() {
+        let store = Store::open_in_memory().unwrap();
+        let now = Timestamp::now();
+        let shared = "provider-session:provider-instance:codex:shared";
+        let mut rec = t3_sample(now);
+        rec.provider_session_id = Some(shared.into());
+        let mut alias = rec.clone();
+        alias.session_id = shared.into();
+        alias.usage = None;
+        store.apply_t3_batch(&[alias]).unwrap();
+        let mut other = rec.clone();
+        other.session_id = "different".into();
+        other.t3_thread_id = "thread-b".into();
+        store.apply_t3_batch(&[other]).unwrap();
+        assert!(store.get_session(shared, 1).unwrap().is_some());
+        store.apply_t3_batch(&[rec]).unwrap();
+        assert!(store.get_session(shared, 1).unwrap().is_none());
+        assert_eq!(
+            store.list_sessions(&SessionQuery::default()).unwrap().len(),
+            2
+        );
     }
 }

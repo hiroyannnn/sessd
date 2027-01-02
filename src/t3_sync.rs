@@ -404,7 +404,15 @@ fn map_t3_row(r: &rusqlite::Row<'_>) -> Result<T3SessionRecord, rusqlite::Error>
     let session_id = native_session_id
         .as_deref()
         .and_then(safe_identifier)
-        .or_else(|| provider_session_id.clone())
+        .or_else(|| {
+            provider_session_id
+                .as_ref()
+                .filter(|id| {
+                    !(id.starts_with("provider-session:provider-instance:")
+                        && id.ends_with(":shared"))
+                })
+                .cloned()
+        })
         .unwrap_or_else(|| format!("t3:{thread_id}"));
 
     let source = provider_name
@@ -651,5 +659,39 @@ mod tests {
                 .unwrap()
                 .contains("PRIVATE_BODY")
         );
+    }
+
+    #[test]
+    fn shared_codex_binding_cannot_collapse_threads_before_native_ids_arrive() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(r#"
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY, title TEXT, default_provider TEXT, provider_instance_id TEXT,
+                created_at TEXT, updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+                provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, updated_at TEXT, payload_json TEXT
+            );
+            INSERT INTO orchestration_v2_projection_threads VALUES
+                ('a',NULL,'codex','codex','2027-01-01T00:00:00Z','2027-01-01T00:00:00Z',NULL,NULL,'{}'),
+                ('b',NULL,'codex','codex','2027-01-01T00:00:00Z','2027-01-01T00:00:00Z',NULL,NULL,'{}');
+            INSERT INTO orchestration_v2_projection_provider_threads
+                SELECT thread_id,thread_id,updated_at,'{"providerSessionId":"provider-session:provider-instance:codex:shared"}'
+                FROM orchestration_v2_projection_threads;
+        "#).unwrap();
+        let read = || read_v2_records(&db, "2027-01-01", false, true, false, false).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.apply_t3_batch(&read()).unwrap().len(), 2);
+        db.execute(
+            "UPDATE orchestration_v2_projection_provider_threads
+             SET payload_json=json_set(payload_json,'$.nativeThreadRef.nativeId','native-a')
+             WHERE thread_id='a'",
+            [],
+        )
+        .unwrap();
+        store.apply_t3_batch(&read()).unwrap();
+        assert!(store.get_session("native-a", 1).unwrap().is_some());
+        assert!(store.get_session("t3:a", 1).unwrap().is_none());
+        assert!(store.get_session("t3:b", 1).unwrap().is_some());
     }
 }
