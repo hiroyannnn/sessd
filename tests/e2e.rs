@@ -198,23 +198,197 @@ async fn e2e_gzip_otlp_ingest_dedups_correlates_v2_t3_and_projects_metadata_only
     assert!(!text.contains("internal secret summary"));
 }
 
+const HEX_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn claude_otlp_env() -> Value {
+    json!({
+        "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+        "OTEL_LOGS_EXPORTER": "otlp",
+        "OTEL_METRICS_EXPORTER": "otlp",
+        "OTEL_EXPORTER_OTLP_PROTOCOL": "http/json",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318",
+        "OTEL_EXPORTER_OTLP_HEADERS": format!("Authorization=Bearer {HEX_TOKEN}"),
+    })
+}
+
+fn claude_settings_with(key: &str, value: Value) -> String {
+    let mut env = claude_otlp_env();
+    env[key] = value;
+    json!({ "env": env }).to_string()
+}
+
+struct DoctorRun {
+    exit_code: Option<i32>,
+    report: Value,
+    output: String,
+}
+
+impl DoctorRun {
+    fn status(&self, name: &str) -> Option<&str> {
+        self.report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .and_then(|c| c["status"].as_str())
+    }
+}
+
+/// Runs the real binary in an isolated home. `output` holds the text and JSON reports together.
+fn run_doctor_cli(settings: Option<&str>, shell_env: &Value) -> DoctorRun {
+    let home = tempfile::tempdir().unwrap();
+    if let Some(text) = settings {
+        std::fs::create_dir(home.path().join(".claude")).unwrap();
+        std::fs::write(home.path().join(".claude/settings.json"), text).unwrap();
+    }
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_sessd"))
+            .args(args)
+            .env_clear()
+            .envs(
+                shell_env
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(k, v)| (k, v.as_str().unwrap())),
+            )
+            .env("HOME", home.path())
+            .output()
+            .unwrap()
+    };
+    let text = run(&["doctor"]);
+    let json = run(&["doctor", "--json"]);
+    assert_eq!(text.status.code(), json.status.code());
+    let mut output = String::new();
+    for bytes in [&text.stdout, &text.stderr, &json.stdout, &json.stderr] {
+        output.push_str(std::str::from_utf8(bytes).unwrap());
+    }
+    let claude_path = home.path().join(".claude");
+    assert!(
+        !output.contains(claude_path.to_str().unwrap()),
+        "leaked the settings path: {output}"
+    );
+    assert!(!output.contains(HEX_TOKEN), "leaked the token: {output}");
+    DoctorRun {
+        exit_code: json.status.code(),
+        report: serde_json::from_slice(&json.stdout).unwrap(),
+        output,
+    }
+}
+
 #[test]
 fn doctor_cli_stays_healthy_when_claude_otlp_is_unconfigured() {
+    let run = run_doctor_cli(None, &Value::Null);
+    assert_eq!(run.exit_code, Some(0));
+    assert_eq!(run.report["healthy"], true);
+    assert_eq!(run.status("claude_otlp"), Some("warn"));
+    assert_eq!(run.status("claude_settings"), None);
+}
+
+#[test]
+fn doctor_cli_never_prints_endpoint_credentials() {
+    for endpoint in [
+        "http://userCanary:pwCanary,other@127.0.0.1:4318",
+        "http://userCanary:pw/Canary@127.0.0.1:4318",
+        "https://userCanary:pw Canary@collector.example:4318",
+    ] {
+        let settings = claude_settings_with("OTEL_EXPORTER_OTLP_ENDPOINT", json!(endpoint));
+        let run = run_doctor_cli(Some(&settings), &Value::Null);
+        assert_eq!(run.exit_code, Some(1));
+        assert_eq!(run.status("claude_settings"), Some("fail"));
+        assert_eq!(run.status("claude_otlp"), Some("warn"));
+        assert!(!run.output.contains("Canary"), "{}", run.output);
+
+        let shell = json!({ "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint });
+        let run = run_doctor_cli(None, &shell);
+        assert_eq!(run.exit_code, Some(1));
+        assert!(!run.output.contains("Canary"), "{}", run.output);
+    }
+}
+
+#[test]
+fn doctor_cli_ignores_urls_outside_endpoint_keys() {
+    let settings = claude_settings_with(
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        json!(format!(
+            "x-endpoint=https://userCanary.example/?k=v,Authorization=Bearer {HEX_TOKEN}"
+        )),
+    );
+    let run = run_doctor_cli(Some(&settings), &Value::Null);
+    assert_eq!(run.exit_code, Some(0), "{}", run.output);
+    assert_eq!(run.status("claude_settings"), Some("ok"));
+    assert_eq!(run.status("claude_otlp"), Some("ok"));
+    assert!(!run.output.contains("Canary"));
+}
+
+#[test]
+fn doctor_cli_does_not_scan_broken_settings_for_urls() {
+    let broken = r#"{"env":{"OTEL_EXPORTER_OTLP_ENDPOINT":"http://userCanary:pwCanary,x@h:1",,"#;
+    let run = run_doctor_cli(Some(broken), &claude_otlp_env());
+    assert_eq!(run.exit_code, Some(0), "{}", run.output);
+    assert_eq!(run.status("claude_settings"), Some("warn"));
+    assert_eq!(run.status("claude_otlp"), Some("warn"));
+    assert!(!run.output.contains("Canary"));
+}
+
+#[test]
+fn doctor_cli_accepts_ipv6_loopback() {
+    let settings = claude_settings_with("OTEL_EXPORTER_OTLP_ENDPOINT", json!("http://[::1]:4318"));
+    let run = run_doctor_cli(Some(&settings), &Value::Null);
+    assert_eq!(run.exit_code, Some(0), "{}", run.output);
+    assert_eq!(run.status("claude_settings"), Some("ok"));
+    assert_eq!(run.status("claude_otlp"), Some("ok"));
+}
+
+#[test]
+fn doctor_cli_warns_when_setup_placeholder_is_pasted_unchanged() {
     let home = tempfile::tempdir().unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_sessd"))
-        .args(["doctor", "--json"])
+        .args(["setup", "claude"])
         .env_clear()
         .env("HOME", home.path())
         .output()
         .unwrap();
-    assert!(out.status.success());
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["healthy"], true);
-    let check = report["checks"]
-        .as_array()
+    let env: serde_json::Map<String, Value> = std::str::from_utf8(&out.stdout)
         .unwrap()
-        .iter()
-        .find(|c| c["name"] == "claude_otlp")
-        .expect("claude_otlp check");
-    assert_eq!(check["status"], "warn");
+        .lines()
+        .filter_map(|line| line.strip_prefix("export ")?.split_once('='))
+        .map(|(k, v)| (k.to_string(), json!(v.trim_matches('"'))))
+        .collect();
+    assert!(!env.is_empty());
+    let run = run_doctor_cli(Some(&json!({ "env": env }).to_string()), &Value::Null);
+    assert_eq!(run.exit_code, Some(0));
+    assert_eq!(run.status("claude_otlp"), Some("warn"), "{}", run.output);
+}
+
+#[test]
+fn doctor_cli_reports_malformed_settings_even_when_shell_env_is_complete() {
+    for settings in [
+        "[]".to_string(),
+        r#"{"env":[]}"#.to_string(),
+        r#"{"env":"invalid"}"#.to_string(),
+        r#"{"env":null}"#.to_string(),
+        claude_settings_with("CLAUDE_CODE_ENABLE_TELEMETRY", json!(1)),
+        claude_settings_with("CLAUDE_CODE_ENABLE_TELEMETRY", json!(true)),
+        claude_settings_with("CLAUDE_CODE_ENABLE_TELEMETRY", Value::Null),
+        claude_settings_with("UNRELATED", json!(1)),
+    ] {
+        let run = run_doctor_cli(Some(&settings), &claude_otlp_env());
+        assert_eq!(run.exit_code, Some(0), "{settings}");
+        assert_eq!(run.status("claude_otlp"), Some("warn"), "{settings}");
+    }
+}
+
+#[test]
+fn doctor_cli_rejects_invalid_ports_and_repeated_slashes() {
+    for endpoint in [
+        "http://localhost:0",
+        "http://localhost:+4318",
+        "http://localhost:65536",
+        "http://localhost:4318///",
+    ] {
+        let settings = claude_settings_with("OTEL_EXPORTER_OTLP_ENDPOINT", json!(endpoint));
+        let run = run_doctor_cli(Some(&settings), &Value::Null);
+        assert_eq!(run.status("claude_otlp"), Some("warn"), "{endpoint}");
+    }
 }

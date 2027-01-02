@@ -4,11 +4,18 @@ use std::path::Path;
 
 use regex_lite::Regex;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, is_valid_hex_token};
 use crate::emit::check_daemon_health;
 use crate::security::{is_loopback_endpoint, sanitize_endpoint_for_display};
+
+const OTLP_ENDPOINT_VARS: [&str; 4] = [
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorCheck {
@@ -57,12 +64,7 @@ pub async fn run_doctor(cfg: &AppConfig) -> DoctorReport {
     }
 
     // 3. Environment variable OTLP hijack inspection
-    for var in [
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
-    ] {
+    for var in OTLP_ENDPOINT_VARS {
         if let Ok(val) = std::env::var(var)
             && !val.trim().is_empty()
         {
@@ -86,18 +88,17 @@ pub async fn run_doctor(cfg: &AppConfig) -> DoctorReport {
     if let Some(home) = dirs::home_dir() {
         for (label, rel) in [
             ("codex_config", ".codex/config.toml"),
-            ("claude_settings", ".claude/settings.json"),
             ("gemini_settings", ".gemini/settings.json"),
         ] {
-            let p = home.join(rel);
-            if let Some(check) = audit_config_endpoints(label, &p) {
-                checks.push(check);
-            }
+            checks.extend(audit_config_endpoints(
+                label,
+                &home.join(rel),
+                &format!("~/{rel}"),
+            ));
         }
-        checks.push(check_claude_otlp(
-            &home.join(".claude/settings.json"),
-            |key| std::env::var(key).ok(),
-        ));
+        let claude = ClaudeSettings::load(&home.join(".claude/settings.json"));
+        checks.extend(audit_claude_endpoints(&claude));
+        checks.push(check_claude_otlp(&claude, |key| std::env::var(key).ok()));
     }
 
     // 5. T3 Code DB availability (read-only correlation)
@@ -174,7 +175,7 @@ fn check_file_mode(label: &str, path: &Path) -> DoctorCheck {
     }
 }
 
-fn audit_config_endpoints(label: &str, path: &Path) -> Option<DoctorCheck> {
+fn audit_config_endpoints(label: &str, path: &Path, display_path: &str) -> Option<DoctorCheck> {
     if !path.exists() {
         return None;
     }
@@ -184,17 +185,23 @@ fn audit_config_endpoints(label: &str, path: &Path) -> Option<DoctorCheck> {
             return Some(DoctorCheck {
                 name: label.into(),
                 status: "warn",
-                detail: format!("could not read {} for endpoint audit: {e}", path.display()),
+                detail: format!(
+                    "could not read {display_path} for endpoint audit ({})",
+                    e.kind()
+                ),
             });
         }
     };
 
-    let url_re =
-        Regex::new(r"(?i)(?:otlp|endpoint)[^\n]{0,80}(https?://[^\s\x22\x27,}\]]+)").ok()?;
+    // Ending a URL anywhere but its closing quote would cut `user:pw,x@host` down to `user:pw`.
+    let url_re = Regex::new(
+        r"(?i)(?:otlp|endpoint)[^\n]{0,80}(?:\x22\s*(https?://[^\x22\n]+)|\x27\s*(https?://[^\x27\n]+))",
+    )
+    .ok()?;
     let mut bad = Vec::new();
     let mut found = 0usize;
     for cap in url_re.captures_iter(&text) {
-        if let Some(m) = cap.get(1) {
+        if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
             found += 1;
             let url = m.as_str();
             if !is_loopback_endpoint(url) {
@@ -209,21 +216,102 @@ fn audit_config_endpoints(label: &str, path: &Path) -> Option<DoctorCheck> {
         Some(DoctorCheck {
             name: label.into(),
             status: "ok",
-            detail: format!(
-                "{found} OTLP endpoint(s) verified loopback in {}",
-                path.display()
-            ),
+            detail: format!("{found} OTLP endpoint(s) verified loopback in {display_path}"),
         })
     } else {
         Some(DoctorCheck {
             name: label.into(),
             status: "fail",
             detail: format!(
-                "NON-LOOPBACK OTLP endpoint(s) in {}: {}",
-                path.display(),
+                "NON-LOOPBACK OTLP endpoint(s) in {display_path}: {}",
                 bad.join(", ")
             ),
         })
+    }
+}
+
+const CLAUDE_SETTINGS: &str = "~/.claude/settings.json";
+
+enum ClaudeSettings {
+    Absent,
+    Unusable(String),
+    Env(Map<String, Value>),
+}
+
+impl ClaudeSettings {
+    /// `Unusable` reasons never quote the file, which may hold secrets anywhere.
+    fn load(path: &Path) -> Self {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Self::Absent,
+            Err(e) => {
+                return Self::Unusable(format!("could not read {CLAUDE_SETTINGS} ({})", e.kind()));
+            }
+        };
+        let mut root = match serde_json::from_str(&text) {
+            Ok(Value::Object(root)) => root,
+            Ok(_) => {
+                return Self::Unusable(format!("{CLAUDE_SETTINGS} is not a JSON object"));
+            }
+            Err(e) => {
+                return Self::Unusable(format!(
+                    "{CLAUDE_SETTINGS} is not valid JSON (line {}, column {})",
+                    e.line(),
+                    e.column()
+                ));
+            }
+        };
+        match root.remove("env") {
+            None => Self::Env(Map::new()),
+            Some(Value::Object(env)) => Self::Env(env),
+            Some(_) => Self::Unusable(format!("\"env\" in {CLAUDE_SETTINGS} is not a JSON object")),
+        }
+    }
+}
+
+fn audit_claude_endpoints(settings: &ClaudeSettings) -> Option<DoctorCheck> {
+    let report = |status, detail| {
+        Some(DoctorCheck {
+            name: "claude_settings".into(),
+            status,
+            detail,
+        })
+    };
+    let env = match settings {
+        ClaudeSettings::Absent => return None,
+        ClaudeSettings::Unusable(reason) => {
+            return report("warn", format!("{reason}; OTLP endpoints not audited"));
+        }
+        ClaudeSettings::Env(env) => env,
+    };
+    let endpoints: Vec<(&str, &str)> = OTLP_ENDPOINT_VARS
+        .into_iter()
+        .filter_map(|key| Some((key, env.get(key)?.as_str()?)))
+        .filter(|(_, url)| !url.trim().is_empty())
+        .collect();
+    let bad: Vec<String> = endpoints
+        .iter()
+        .filter(|(_, url)| !is_loopback_endpoint(url))
+        .map(|(key, url)| format!("{key} ({})", sanitize_endpoint_for_display(url)))
+        .collect();
+    if !bad.is_empty() {
+        report(
+            "fail",
+            format!(
+                "NON-LOOPBACK or invalid OTLP endpoint(s) in {CLAUDE_SETTINGS}: {}",
+                bad.join(", ")
+            ),
+        )
+    } else if endpoints.is_empty() {
+        None
+    } else {
+        report(
+            "ok",
+            format!(
+                "{} OTLP endpoint(s) verified loopback in {CLAUDE_SETTINGS}",
+                endpoints.len()
+            ),
+        )
     }
 }
 
@@ -262,12 +350,12 @@ const CLAUDE_OTLP_REQUIREMENTS: [EnvRequirement; 6] = [
     },
     EnvRequirement {
         key: CLAUDE_OTLP_ENDPOINT,
-        expected: "an http:// loopback URL without a path",
+        expected: "an http:// loopback URL with a valid port and no path",
         accepts: is_loopback_base_url,
     },
     EnvRequirement {
         key: "OTEL_EXPORTER_OTLP_HEADERS",
-        expected: "Authorization=Bearer <token>",
+        expected: "Authorization=Bearer <64 lowercase hex chars> (placeholder not replaced, or malformed token)",
         accepts: has_bearer_header,
     },
 ];
@@ -278,66 +366,52 @@ fn exports_otlp(exporters: &str) -> bool {
 
 /// Exporters append `/v1/logs` to the base URL, so a path here would miss sessd's routes.
 fn is_loopback_base_url(url: &str) -> bool {
-    url.starts_with("http://")
-        && is_loopback_endpoint(url)
-        && sanitize_endpoint_for_display(url) == url.trim_end_matches('/')
+    is_loopback_endpoint(url)
+        && url.strip_prefix("http://").is_some_and(|rest| {
+            !rest
+                .strip_suffix('/')
+                .unwrap_or(rest)
+                .contains(['/', '?', '#'])
+        })
 }
 
 fn has_bearer_header(headers: &str) -> bool {
-    headers.split(',').any(|header| {
-        header.split_once('=').is_some_and(|(name, value)| {
-            let value = value.replace("%20", " ");
-            name.trim().eq_ignore_ascii_case("authorization")
-                && value
-                    .trim_start()
-                    .split_once(' ')
-                    .is_some_and(|(scheme, token)| {
-                        matches!(scheme, "Bearer" | "bearer") && !token.trim().is_empty()
-                    })
+    let mut authorizations = headers
+        .split(',')
+        .filter_map(|header| header.split_once('='))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))
+        .map(|(_, value)| value.replace("%20", " "))
+        .peekable();
+    authorizations.peek().is_some()
+        && authorizations.all(|value| {
+            value.trim().split_once(' ').is_some_and(|(scheme, token)| {
+                matches!(scheme, "Bearer" | "bearer") && is_valid_hex_token(token.trim())
+            })
         })
-    })
 }
 
 /// Never fails the report: the export is optional, and hijacked endpoints already fail in
-/// `audit_config_endpoints`. Details carry key names and expected values only, because any of
+/// `audit_claude_endpoints`. Details carry key names and expected values only, because any of
 /// these settings may hold a pasted secret.
 fn check_claude_otlp(
-    settings_path: &Path,
+    settings: &ClaudeSettings,
     shell_env: impl Fn(&str) -> Option<String>,
 ) -> DoctorCheck {
-    const SETTINGS: &str = "~/.claude/settings.json";
     let report = |status, detail| DoctorCheck {
         name: "claude_otlp".into(),
         status,
         detail,
     };
-
-    let (settings, source) = match fs::read_to_string(settings_path) {
-        Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(settings) => (settings, format!("{SETTINGS} env")),
-            Err(e) => {
-                return report(
-                    "warn",
-                    format!(
-                        "{SETTINGS} is not valid JSON (line {}, column {}); Claude Code OTLP export not checked",
-                        e.line(),
-                        e.column()
-                    ),
-                );
-            }
-        },
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            (Value::Null, format!("{SETTINGS} (not found)"))
-        }
-        Err(e) => {
+    let no_env = Map::new();
+    let (env, source) = match settings {
+        ClaudeSettings::Absent => (&no_env, format!("{CLAUDE_SETTINGS} (not found)")),
+        ClaudeSettings::Unusable(reason) => {
             return report(
                 "warn",
-                format!(
-                    "could not read {SETTINGS} ({}); Claude Code OTLP export not checked",
-                    e.kind()
-                ),
+                format!("{reason}; Claude Code OTLP export not checked"),
             );
         }
+        ClaudeSettings::Env(env) => (env, format!("{CLAUDE_SETTINGS} env")),
     };
 
     let mut missing = Vec::new();
@@ -345,10 +419,12 @@ fn check_claude_otlp(
     let mut endpoint = String::new();
     let mut uses_shell_env = false;
     for req in &CLAUDE_OTLP_REQUIREMENTS {
-        let value = match settings.pointer("/env").and_then(|env| env.get(req.key)) {
+        let value = match env.get(req.key) {
             Some(Value::String(s)) => s.clone(),
-            Some(v @ (Value::Number(_) | Value::Bool(_))) => v.to_string(),
-            Some(_) => String::new(),
+            Some(_) => {
+                problems.push(format!("{} should be a JSON string", req.key));
+                continue;
+            }
             None => {
                 let value = shell_env(req.key).unwrap_or_default();
                 uses_shell_env |= !value.trim().is_empty();
@@ -364,6 +440,11 @@ fn check_claude_otlp(
             endpoint = sanitize_endpoint_for_display(value);
         }
     }
+    if env.iter().any(|(key, value)| {
+        !value.is_string() && !CLAUDE_OTLP_REQUIREMENTS.iter().any(|req| req.key == key)
+    }) {
+        problems.push("every other env value should be a JSON string too".into());
+    }
 
     if !missing.is_empty() {
         problems.insert(0, format!("missing {}", missing.join(", ")));
@@ -372,7 +453,7 @@ fn check_claude_otlp(
         return report(
             "warn",
             format!(
-                "Claude Code OTLP export incomplete (optional; checked {source} and this shell): {}; run `sessd setup claude` (README: Quick Start)",
+                "Claude Code OTLP export incomplete (optional; checked {source} and this shell): {}; run `sessd setup claude --with-token` (README: Quick Start)",
                 problems.join("; ")
             ),
         );
@@ -384,7 +465,7 @@ fn check_claude_otlp(
     };
     report(
         "ok",
-        format!("Claude Code exports to {endpoint} ({source}); token value not verified"),
+        format!("Claude Code exports to {endpoint} ({source}); token not compared with sessd's"),
     )
 }
 
@@ -413,7 +494,7 @@ mod tests {
         if let Some(text) = settings {
             fs::write(&path, text).unwrap();
         }
-        let check = check_claude_otlp(&path, |key| {
+        let check = check_claude_otlp(&ClaudeSettings::load(&path), |key| {
             shell
                 .iter()
                 .find(|(k, _)| *k == key)
@@ -440,7 +521,7 @@ mod tests {
     #[test]
     fn claude_otlp_accepts_equivalent_values() {
         let mut env = complete_env();
-        env["CLAUDE_CODE_ENABLE_TELEMETRY"] = json!(1);
+        env["CLAUDE_CODE_ENABLE_TELEMETRY"] = json!("true");
         env["OTEL_LOGS_EXPORTER"] = json!("console, otlp");
         env["OTEL_EXPORTER_OTLP_ENDPOINT"] = json!("http://localhost:4318/");
         env["OTEL_EXPORTER_OTLP_HEADERS"] =
@@ -479,6 +560,9 @@ mod tests {
     #[test]
     fn claude_otlp_reports_unusable_values_without_echoing_them() {
         let bearer = format!("Bearer {TOKEN}");
+        let spaced = format!("Authorization=Bearer {} {}", &TOKEN[..32], &TOKEN[32..]);
+        let uppercase = format!("Authorization=Bearer {}", TOKEN.to_uppercase());
+        let conflicting = format!("Authorization=Bearer {TOKEN},authorization=Bearer hunter2");
         for (key, value) in [
             ("CLAUDE_CODE_ENABLE_TELEMETRY", "0"),
             ("OTEL_LOGS_EXPORTER", "hunter2"),
@@ -497,6 +581,13 @@ mod tests {
             ("OTEL_EXPORTER_OTLP_HEADERS", bearer.as_str()),
             ("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Basic hunter2"),
             ("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer "),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer abc"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", spaced.as_str()),
+            ("OTEL_EXPORTER_OTLP_HEADERS", uppercase.as_str()),
+            ("OTEL_EXPORTER_OTLP_HEADERS", conflicting.as_str()),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:0"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:+4318"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318//"),
         ] {
             let mut env = complete_env();
             env[key] = json!(value);
@@ -525,16 +616,84 @@ mod tests {
     }
 
     #[test]
-    fn claude_otlp_survives_unexpected_json_shapes() {
-        for text in [
-            "[]".to_string(),
-            json!({ "env": TOKEN }).to_string(),
-            json!({ "env": { "OTEL_EXPORTER_OTLP_HEADERS": { "Authorization": TOKEN } } })
-                .to_string(),
+    fn claude_otlp_distinguishes_malformed_structure_from_missing_keys() {
+        for (text, reason) in [
+            ("[]".to_string(), "settings.json is not a JSON object"),
+            (json!({ "env": TOKEN }).to_string(), "\"env\" in"),
+            (json!({ "env": [TOKEN] }).to_string(), "\"env\" in"),
+            (json!({ "env": null }).to_string(), "\"env\" in"),
         ] {
             let check = check_settings(Some(&text), &[]);
             assert_eq!(check.status, "warn");
-            assert!(check.detail.contains("OTEL_EXPORTER_OTLP_HEADERS"));
+            assert!(check.detail.contains(reason), "{}", check.detail);
+            assert!(!check.detail.contains("missing"), "{}", check.detail);
+        }
+        let check = check_settings(Some("{}"), &[]);
+        assert!(check.detail.contains("missing"), "{}", check.detail);
+    }
+
+    #[test]
+    fn claude_otlp_requires_string_env_values() {
+        for value in [
+            json!(1),
+            json!(true),
+            json!(null),
+            json!([TOKEN]),
+            json!({ "Authorization": TOKEN }),
+        ] {
+            for (key, problem) in [
+                (
+                    "OTEL_EXPORTER_OTLP_HEADERS",
+                    "OTEL_EXPORTER_OTLP_HEADERS should be a JSON string",
+                ),
+                ("UNRELATED", "every other env value should be a JSON string"),
+            ] {
+                let mut env = complete_env();
+                env[key] = value.clone();
+                let check = check_env(&env);
+                assert_eq!(check.status, "warn");
+                assert!(check.detail.contains(problem), "{}", check.detail);
+            }
+        }
+    }
+
+    #[test]
+    fn claude_endpoint_audit_covers_signal_specific_endpoints() {
+        for key in OTLP_ENDPOINT_VARS {
+            let audit = |url: &str| {
+                let mut env = Map::new();
+                env.insert(key.into(), json!(url));
+                audit_claude_endpoints(&ClaudeSettings::Env(env))
+            };
+            let bad = audit("https://user:hunter2@collector.example/v1/logs").unwrap();
+            assert_eq!(bad.status, "fail");
+            assert!(bad.detail.contains(key));
+            assert!(bad.detail.contains("https://collector.example"));
+            assert!(!bad.detail.contains("hunter2"));
+            assert_eq!(audit("http://[::1]:4318/v1/logs").unwrap().status, "ok");
+            assert!(audit(" ").is_none());
+        }
+    }
+
+    #[test]
+    fn text_audit_handles_ipv6_and_never_prints_partial_userinfo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let audit = |line: &str| {
+            fs::write(&path, line).unwrap();
+            audit_config_endpoints("codex_config", &path, "~/.codex/config.toml").unwrap()
+        };
+        assert_eq!(audit(r#"endpoint = "http://[::1]:4318""#).status, "ok");
+        assert_eq!(audit("endpoint = 'http://127.0.0.1:4318'").status, "ok");
+        for line in [
+            r#"endpoint = "http://userCanary:pwCanary,x@127.0.0.1:4318""#,
+            r#"endpoint = "http://userCanary:1 Canary@127.0.0.1:4318""#,
+            "endpoint = 'http://userCanary:pw}Canary@127.0.0.1:4318'",
+        ] {
+            let check = audit(line);
+            assert_eq!(check.status, "fail", "{line}");
+            assert!(!check.detail.contains("Canary"), "{}", check.detail);
+            assert!(!check.detail.contains(tmp.path().to_str().unwrap()));
         }
     }
 
@@ -586,7 +745,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let res = audit_config_endpoints("codex_config", &bad_cfg).unwrap();
+        let res = audit_config_endpoints("codex_config", &bad_cfg, "~/.codex/config.toml").unwrap();
         assert_eq!(res.status, "fail");
         assert!(!res.detail.contains("secretpass"));
         assert!(!res.detail.contains("k=v"));
@@ -601,7 +760,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let res2 = audit_config_endpoints("codex_config", &ok_cfg).unwrap();
+        let res2 = audit_config_endpoints("codex_config", &ok_cfg, "~/.codex/config.toml").unwrap();
         assert_eq!(res2.status, "ok");
     }
 }

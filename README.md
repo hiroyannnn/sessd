@@ -78,7 +78,7 @@ sessd digest --hours 24
 sessd doctor
 ```
 
-`sessd doctor` warns (`claude_otlp`) when the variables printed by `sessd setup claude` are missing or malformed in the `env` block of `~/.claude/settings.json` and in the current shell. It names the keys to fix, never their values, and does not compare the bearer token with sessd's. A warning leaves the exit code at 0.
+`sessd doctor` warns (`claude_otlp`) when the variables printed by `sessd setup claude` are missing or malformed in the `env` block of `~/.claude/settings.json` and in the current shell. `env` must be a JSON object whose values are all strings (`"1"`, not `1`), and the bearer token must be sessd's 64-character hex format. It names the keys to fix, never their values, and does not compare the token with sessd's. This warning alone leaves the exit code at 0.
 
 ## License
 
