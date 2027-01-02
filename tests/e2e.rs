@@ -197,3 +197,24 @@ async fn e2e_gzip_otlp_ingest_dedups_correlates_v2_t3_and_projects_metadata_only
     assert!(!text.contains("/Users/secret-home"));
     assert!(!text.contains("internal secret summary"));
 }
+
+#[test]
+fn doctor_cli_stays_healthy_when_claude_otlp_is_unconfigured() {
+    let home = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sessd"))
+        .args(["doctor", "--json"])
+        .env_clear()
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["healthy"], true);
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "claude_otlp")
+        .expect("claude_otlp check");
+    assert_eq!(check["status"], "warn");
+}
