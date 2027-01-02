@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use regex_lite::Regex;
 use serde::Serialize;
@@ -69,15 +70,18 @@ pub async fn run_doctor(cfg: &AppConfig) -> DoctorReport {
             && !val.trim().is_empty()
         {
             let ok = is_loopback_endpoint(&val);
-            let safe_url = sanitize_endpoint_for_display(&val);
             checks.push(DoctorCheck {
                 name: format!("env:{var}"),
                 status: if ok { "ok" } else { "fail" },
                 detail: if ok {
-                    format!("loopback endpoint ({safe_url})")
+                    format!(
+                        "loopback endpoint ({})",
+                        sanitize_endpoint_for_display(&val)
+                    )
                 } else {
                     format!(
-                        "NON-LOOPBACK OTLP endpoint detected ({safe_url}) — possible telemetry exfiltration!"
+                        "NON-LOOPBACK or invalid OTLP endpoint detected ({}) — possible telemetry exfiltration!",
+                        describe_rejected_endpoint(&val)
                     )
                 },
             });
@@ -86,16 +90,8 @@ pub async fn run_doctor(cfg: &AppConfig) -> DoctorReport {
 
     // 4. Inspect common agent config files for non-loopback OTLP endpoints
     if let Some(home) = dirs::home_dir() {
-        for (label, rel) in [
-            ("codex_config", ".codex/config.toml"),
-            ("gemini_settings", ".gemini/settings.json"),
-        ] {
-            checks.extend(audit_config_endpoints(
-                label,
-                &home.join(rel),
-                &format!("~/{rel}"),
-            ));
-        }
+        checks.extend(audit_codex_endpoints(&home.join(".codex/config.toml")));
+        checks.extend(audit_gemini_endpoint(&home.join(".gemini/settings.json")));
         let claude = ClaudeSettings::load(&home.join(".claude/settings.json"));
         checks.extend(audit_claude_endpoints(&claude));
         checks.push(check_claude_otlp(&claude, |key| std::env::var(key).ok()));
@@ -175,58 +171,126 @@ fn check_file_mode(label: &str, path: &Path) -> DoctorCheck {
     }
 }
 
-fn audit_config_endpoints(label: &str, path: &Path, display_path: &str) -> Option<DoctorCheck> {
-    if !path.exists() {
-        return None;
-    }
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) => {
-            return Some(DoctorCheck {
-                name: label.into(),
-                status: "warn",
-                detail: format!(
-                    "could not read {display_path} for endpoint audit ({})",
-                    e.kind()
-                ),
-            });
-        }
-    };
-
-    // Ending a URL anywhere but its closing quote would cut `user:pw,x@host` down to `user:pw`.
-    let url_re = Regex::new(
-        r"(?i)(?:otlp|endpoint)[^\n]{0,80}(?:\x22\s*(https?://[^\x22\n]+)|\x27\s*(https?://[^\x27\n]+))",
-    )
-    .ok()?;
-    let mut bad = Vec::new();
-    let mut found = 0usize;
-    for cap in url_re.captures_iter(&text) {
-        if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
-            found += 1;
-            let url = m.as_str();
-            if !is_loopback_endpoint(url) {
-                bad.push(sanitize_endpoint_for_display(url));
-            }
-        }
-    }
-    if found == 0 {
-        return None;
-    }
-    if bad.is_empty() {
-        Some(DoctorCheck {
-            name: label.into(),
-            status: "ok",
-            detail: format!("{found} OTLP endpoint(s) verified loopback in {display_path}"),
-        })
+/// Explains a URL that `is_loopback_endpoint` refused, without revealing its credentials.
+fn describe_rejected_endpoint(url: &str) -> String {
+    let shown = sanitize_endpoint_for_display(url);
+    if is_loopback_endpoint(&shown) {
+        format!("{shown}, credentials in the URL are not allowed")
     } else {
-        Some(DoctorCheck {
-            name: label.into(),
-            status: "fail",
-            detail: format!(
-                "NON-LOOPBACK OTLP endpoint(s) in {display_path}: {}",
+        shown
+    }
+}
+
+fn judge_endpoints(
+    label: &str,
+    display_path: &str,
+    endpoints: &[(&str, &str)],
+) -> Option<DoctorCheck> {
+    if endpoints.is_empty() {
+        return None;
+    }
+    let bad: Vec<String> = endpoints
+        .iter()
+        .filter(|(_, url)| !is_loopback_endpoint(url))
+        .map(|(key, url)| format!("{key} ({})", describe_rejected_endpoint(url)))
+        .collect();
+    let (status, detail) = if bad.is_empty() {
+        (
+            "ok",
+            format!(
+                "{} OTLP endpoint(s) verified loopback in {display_path}",
+                endpoints.len()
+            ),
+        )
+    } else {
+        (
+            "fail",
+            format!(
+                "NON-LOOPBACK or invalid OTLP endpoint(s) in {display_path}: {}",
                 bad.join(", ")
             ),
-        })
+        )
+    };
+    Some(DoctorCheck {
+        name: label.into(),
+        status,
+        detail,
+    })
+}
+
+fn endpoints_not_audited(label: &str, reason: &str) -> DoctorCheck {
+    DoctorCheck {
+        name: label.into(),
+        status: "warn",
+        detail: format!("{reason}; OTLP endpoints not audited"),
+    }
+}
+
+/// Returns `None` for a missing file. Errors never quote the file, which may hold secrets anywhere.
+fn read_config(path: &Path, display_path: &str) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not read {display_path} ({})", e.kind())),
+    }
+}
+
+fn read_json_object(path: &Path, display_path: &str) -> Result<Option<Map<String, Value>>, String> {
+    let Some(text) = read_config(path, display_path)? else {
+        return Ok(None);
+    };
+    match serde_json::from_str(&text) {
+        Ok(Value::Object(root)) => Ok(Some(root)),
+        Ok(_) => Err(format!("{display_path} is not a JSON object")),
+        Err(e) => Err(format!(
+            "{display_path} is not valid JSON (line {}, column {})",
+            e.line(),
+            e.column()
+        )),
+    }
+}
+
+/// Matches only the value assigned to an `endpoint` key: other URLs on the same line, such as
+/// `headers` in an inline table, are not export destinations. The URL runs to its closing quote
+/// because stopping earlier would cut `user:pw,x@host` down to `user:pw`.
+static CODEX_ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(?:^|[^a-z0-9_-])endpoint[\x22\x27]?[ \t]*=[ \t]*",
+        r"(?:(?:\x22{3}|\x22)\s*(https?://[^\x22\n]+)|(?:\x27{3}|\x27)\s*(https?://[^\x27\n]+))",
+    ))
+    .unwrap()
+});
+
+fn audit_codex_endpoints(path: &Path) -> Option<DoctorCheck> {
+    const LABEL: &str = "codex_config";
+    const CONFIG: &str = "~/.codex/config.toml";
+    let text = match read_config(path, CONFIG) {
+        Ok(text) => text?,
+        Err(reason) => return Some(endpoints_not_audited(LABEL, &reason)),
+    };
+    let endpoints: Vec<(&str, &str)> = CODEX_ENDPOINT
+        .captures_iter(&text)
+        .filter_map(|cap| cap.get(1).or_else(|| cap.get(2)))
+        .map(|url| ("endpoint", url.as_str()))
+        .collect();
+    judge_endpoints(LABEL, CONFIG, &endpoints)
+}
+
+fn audit_gemini_endpoint(path: &Path) -> Option<DoctorCheck> {
+    const LABEL: &str = "gemini_settings";
+    const SETTINGS: &str = "~/.gemini/settings.json";
+    const KEY: &str = "telemetry.otlpEndpoint";
+    let root = match read_json_object(path, SETTINGS) {
+        Ok(root) => root?,
+        Err(reason) => return Some(endpoints_not_audited(LABEL, &reason)),
+    };
+    match root.get("telemetry")?.get("otlpEndpoint")? {
+        Value::String(url) if url.trim().is_empty() => None,
+        Value::String(url) => judge_endpoints(LABEL, SETTINGS, &[(KEY, url)]),
+        _ => Some(endpoints_not_audited(
+            LABEL,
+            &format!("{KEY} in {SETTINGS} is not a JSON string"),
+        )),
     }
 }
 
@@ -239,27 +303,11 @@ enum ClaudeSettings {
 }
 
 impl ClaudeSettings {
-    /// `Unusable` reasons never quote the file, which may hold secrets anywhere.
     fn load(path: &Path) -> Self {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Self::Absent,
-            Err(e) => {
-                return Self::Unusable(format!("could not read {CLAUDE_SETTINGS} ({})", e.kind()));
-            }
-        };
-        let mut root = match serde_json::from_str(&text) {
-            Ok(Value::Object(root)) => root,
-            Ok(_) => {
-                return Self::Unusable(format!("{CLAUDE_SETTINGS} is not a JSON object"));
-            }
-            Err(e) => {
-                return Self::Unusable(format!(
-                    "{CLAUDE_SETTINGS} is not valid JSON (line {}, column {})",
-                    e.line(),
-                    e.column()
-                ));
-            }
+        let mut root = match read_json_object(path, CLAUDE_SETTINGS) {
+            Ok(Some(root)) => root,
+            Ok(None) => return Self::Absent,
+            Err(reason) => return Self::Unusable(reason),
         };
         match root.remove("env") {
             None => Self::Env(Map::new()),
@@ -270,18 +318,10 @@ impl ClaudeSettings {
 }
 
 fn audit_claude_endpoints(settings: &ClaudeSettings) -> Option<DoctorCheck> {
-    let report = |status, detail| {
-        Some(DoctorCheck {
-            name: "claude_settings".into(),
-            status,
-            detail,
-        })
-    };
+    const LABEL: &str = "claude_settings";
     let env = match settings {
         ClaudeSettings::Absent => return None,
-        ClaudeSettings::Unusable(reason) => {
-            return report("warn", format!("{reason}; OTLP endpoints not audited"));
-        }
+        ClaudeSettings::Unusable(reason) => return Some(endpoints_not_audited(LABEL, reason)),
         ClaudeSettings::Env(env) => env,
     };
     let endpoints: Vec<(&str, &str)> = OTLP_ENDPOINT_VARS
@@ -289,30 +329,7 @@ fn audit_claude_endpoints(settings: &ClaudeSettings) -> Option<DoctorCheck> {
         .filter_map(|key| Some((key, env.get(key)?.as_str()?)))
         .filter(|(_, url)| !url.trim().is_empty())
         .collect();
-    let bad: Vec<String> = endpoints
-        .iter()
-        .filter(|(_, url)| !is_loopback_endpoint(url))
-        .map(|(key, url)| format!("{key} ({})", sanitize_endpoint_for_display(url)))
-        .collect();
-    if !bad.is_empty() {
-        report(
-            "fail",
-            format!(
-                "NON-LOOPBACK or invalid OTLP endpoint(s) in {CLAUDE_SETTINGS}: {}",
-                bad.join(", ")
-            ),
-        )
-    } else if endpoints.is_empty() {
-        None
-    } else {
-        report(
-            "ok",
-            format!(
-                "{} OTLP endpoint(s) verified loopback in {CLAUDE_SETTINGS}",
-                endpoints.len()
-            ),
-        )
-    }
+    judge_endpoints(LABEL, CLAUDE_SETTINGS, &endpoints)
 }
 
 struct EnvRequirement {
@@ -676,12 +693,30 @@ mod tests {
     }
 
     #[test]
-    fn text_audit_handles_ipv6_and_never_prints_partial_userinfo() {
+    fn gemini_audit_reads_only_a_string_otlp_endpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let audit = |settings: Value| {
+            fs::write(&path, settings.to_string()).unwrap();
+            audit_gemini_endpoint(&path).map(|check| check.status)
+        };
+        let endpoint = |value: Value| json!({ "telemetry": { "otlpEndpoint": value } });
+        assert_eq!(audit(endpoint(json!("http://[::1]:4318"))), Some("ok"));
+        assert_eq!(audit(endpoint(json!("collector:4318"))), Some("fail"));
+        assert_eq!(audit(endpoint(json!(["https://x.example"]))), Some("warn"));
+        assert_eq!(audit(json!([])), Some("warn"));
+        assert_eq!(audit(endpoint(json!(""))), None);
+        assert_eq!(audit(json!({ "telemetry": { "enabled": true } })), None);
+        assert_eq!(audit(json!({ "endpoint": "https://x.example" })), None);
+    }
+
+    #[test]
+    fn codex_audit_handles_ipv6_and_never_prints_partial_userinfo() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.toml");
         let audit = |line: &str| {
             fs::write(&path, line).unwrap();
-            audit_config_endpoints("codex_config", &path, "~/.codex/config.toml").unwrap()
+            audit_codex_endpoints(&path).unwrap()
         };
         assert_eq!(audit(r#"endpoint = "http://[::1]:4318""#).status, "ok");
         assert_eq!(audit("endpoint = 'http://127.0.0.1:4318'").status, "ok");
@@ -745,7 +780,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let res = audit_config_endpoints("codex_config", &bad_cfg, "~/.codex/config.toml").unwrap();
+        let res = audit_codex_endpoints(&bad_cfg).unwrap();
         assert_eq!(res.status, "fail");
         assert!(!res.detail.contains("secretpass"));
         assert!(!res.detail.contains("k=v"));
@@ -760,7 +795,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let res2 = audit_config_endpoints("codex_config", &ok_cfg, "~/.codex/config.toml").unwrap();
+        let res2 = audit_codex_endpoints(&ok_cfg).unwrap();
         assert_eq!(res2.status, "ok");
     }
 }

@@ -236,10 +236,15 @@ impl DoctorRun {
 
 /// Runs the real binary in an isolated home. `output` holds the text and JSON reports together.
 fn run_doctor_cli(settings: Option<&str>, shell_env: &Value) -> DoctorRun {
+    run_doctor_cli_with(".claude/settings.json", settings, shell_env)
+}
+
+fn run_doctor_cli_with(config: &str, text: Option<&str>, shell_env: &Value) -> DoctorRun {
     let home = tempfile::tempdir().unwrap();
-    if let Some(text) = settings {
-        std::fs::create_dir(home.path().join(".claude")).unwrap();
-        std::fs::write(home.path().join(".claude/settings.json"), text).unwrap();
+    let config_path = home.path().join(config);
+    if let Some(text) = text {
+        std::fs::create_dir(config_path.parent().unwrap()).unwrap();
+        std::fs::write(&config_path, text).unwrap();
     }
     let run = |args: &[&str]| {
         std::process::Command::new(env!("CARGO_BIN_EXE_sessd"))
@@ -263,9 +268,8 @@ fn run_doctor_cli(settings: Option<&str>, shell_env: &Value) -> DoctorRun {
     for bytes in [&text.stdout, &text.stderr, &json.stdout, &json.stderr] {
         output.push_str(std::str::from_utf8(bytes).unwrap());
     }
-    let claude_path = home.path().join(".claude");
     assert!(
-        !output.contains(claude_path.to_str().unwrap()),
+        !output.contains(config_path.to_str().unwrap()),
         "leaked the settings path: {output}"
     );
     assert!(!output.contains(HEX_TOKEN), "leaked the token: {output}");
@@ -390,5 +394,86 @@ fn doctor_cli_rejects_invalid_ports_and_repeated_slashes() {
         let settings = claude_settings_with("OTEL_EXPORTER_OTLP_ENDPOINT", json!(endpoint));
         let run = run_doctor_cli(Some(&settings), &Value::Null);
         assert_eq!(run.status("claude_otlp"), Some("warn"), "{endpoint}");
+    }
+}
+
+const EXTERNAL: &str = "https://collector.example.com:4318";
+const LOOPBACK: &str = "http://127.0.0.1:4318";
+
+#[test]
+fn doctor_cli_judges_gemini_by_its_otlp_endpoint_only() {
+    for (otlp, other, status, exit_code) in [
+        (EXTERNAL, LOOPBACK, "fail", 1),
+        (LOOPBACK, EXTERNAL, "ok", 0),
+    ] {
+        let settings = format!(
+            r#"{{"telemetry":{{"enabled":true,"otlpEndpoint":"{otlp}"}},"mcpServers":{{"demo":{{"httpUrl":"{other}"}}}}}}"#
+        );
+        let run = run_doctor_cli_with(".gemini/settings.json", Some(&settings), &Value::Null);
+        assert_eq!(run.status("gemini_settings"), Some(status), "{settings}");
+        assert_eq!(run.exit_code, Some(exit_code), "{settings}");
+    }
+}
+
+#[test]
+fn doctor_cli_does_not_scan_broken_gemini_settings_for_urls() {
+    let broken = r#"{"telemetry":{"otlpEndpoint":"http://userCanary:pwCanary,x@h:1",,"#;
+    let run = run_doctor_cli_with(".gemini/settings.json", Some(broken), &Value::Null);
+    assert_eq!(run.status("gemini_settings"), Some("warn"));
+    assert_eq!(run.exit_code, Some(0));
+    assert!(!run.output.contains("Canary"), "{}", run.output);
+}
+
+#[test]
+fn doctor_cli_judges_codex_by_its_endpoint_keys_only() {
+    for (otlp, other, status, exit_code) in [
+        (EXTERNAL, LOOPBACK, "fail", 1),
+        (LOOPBACK, EXTERNAL, "ok", 0),
+    ] {
+        for config in [
+            format!(
+                r#"exporter = {{ otlp-http = {{ endpoint = "{otlp}", headers = {{ Referer = "{other}" }} }} }}"#
+            ),
+            format!(
+                r#"exporter = {{ otlp-http = {{ headers = {{ Referer = "{other}" }}, endpoint = '{otlp}' }} }}"#
+            ),
+            format!(
+                r#"otel.exporter.otlp-http = {{ "endpoint"="{otlp}", x-endpoint = "{other}" }}"#
+            ),
+            format!("[otel.exporter.otlp-http]\nendpoint = \"\"\"\n{otlp}\"\"\"\n"),
+        ] {
+            let run = run_doctor_cli_with(".codex/config.toml", Some(&config), &Value::Null);
+            assert_eq!(run.status("codex_config"), Some(status), "{config}");
+            assert_eq!(run.exit_code, Some(exit_code), "{config}");
+        }
+    }
+}
+
+#[test]
+fn doctor_cli_explains_why_loopback_with_credentials_fails() {
+    let url = "http://userCanary:pwCanary@127.0.0.1:4318";
+    let claude = claude_settings_with("OTEL_EXPORTER_OTLP_ENDPOINT", json!(url));
+    let gemini = json!({ "telemetry": { "otlpEndpoint": url } }).to_string();
+    let codex = format!("endpoint = \"{url}\"");
+    let shell = json!({ "OTEL_EXPORTER_OTLP_ENDPOINT": url });
+    for run in [
+        run_doctor_cli(Some(&claude), &Value::Null),
+        run_doctor_cli_with(".gemini/settings.json", Some(&gemini), &Value::Null),
+        run_doctor_cli_with(".codex/config.toml", Some(&codex), &Value::Null),
+        run_doctor_cli(None, &shell),
+    ] {
+        assert_eq!(run.exit_code, Some(1));
+        assert!(
+            run.output.contains("NON-LOOPBACK or invalid OTLP endpoint"),
+            "{}",
+            run.output
+        );
+        assert!(
+            run.output
+                .contains("http://127.0.0.1:4318, credentials in the URL are not allowed"),
+            "{}",
+            run.output
+        );
+        assert!(!run.output.contains("Canary"), "{}", run.output);
     }
 }
