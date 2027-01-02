@@ -425,6 +425,23 @@ fn doctor_cli_does_not_scan_broken_gemini_settings_for_urls() {
 }
 
 #[test]
+fn doctor_cli_audits_gemini_settings_that_contain_comments() {
+    for (otlp, status, exit_code) in [(EXTERNAL, "fail", 1), (LOOPBACK, "ok", 0)] {
+        let settings = format!(
+            r#"// Add to ~/.gemini/settings.json
+{{
+  /* "telemetry": {{ "otlpEndpoint": "http://ignored.example" }}, */
+  "note": "escaped \" quote // not a comment /* nor this",
+  "telemetry": {{ "otlpEndpoint": "{otlp}" }} // trailing
+}}"#
+        );
+        let run = run_doctor_cli_with(".gemini/settings.json", Some(&settings), &Value::Null);
+        assert_eq!(run.status("gemini_settings"), Some(status), "{settings}");
+        assert_eq!(run.exit_code, Some(exit_code), "{settings}");
+    }
+}
+
+#[test]
 fn doctor_cli_judges_codex_by_its_endpoint_keys_only() {
     for (otlp, other, status, exit_code) in [
         (EXTERNAL, LOOPBACK, "fail", 1),

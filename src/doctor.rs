@@ -235,12 +235,9 @@ fn read_config(path: &Path, display_path: &str) -> Result<Option<String>, String
     }
 }
 
-fn read_json_object(path: &Path, display_path: &str) -> Result<Option<Map<String, Value>>, String> {
-    let Some(text) = read_config(path, display_path)? else {
-        return Ok(None);
-    };
-    match serde_json::from_str(&text) {
-        Ok(Value::Object(root)) => Ok(Some(root)),
+fn parse_json_object(text: &str, display_path: &str) -> Result<Map<String, Value>, String> {
+    match serde_json::from_str(text) {
+        Ok(Value::Object(root)) => Ok(root),
         Ok(_) => Err(format!("{display_path} is not a JSON object")),
         Err(e) => Err(format!(
             "{display_path} is not valid JSON (line {}, column {})",
@@ -248,6 +245,43 @@ fn read_json_object(path: &Path, display_path: &str) -> Result<Option<Map<String
             e.column()
         )),
     }
+}
+
+/// Gemini CLI strips comments before parsing, so a commented file is live configuration and
+/// rejecting it would leave its endpoint unaudited.
+fn strip_json_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', _) if in_string => {
+                out.push(c);
+                out.extend(chars.next());
+            }
+            ('"', _) => {
+                in_string = !in_string;
+                out.push(c);
+            }
+            ('/', Some('/')) if !in_string => while chars.next_if(|c| *c != '\n').is_some() {},
+            ('/', Some('*')) if !in_string => {
+                chars.next();
+                let mut previous = ' ';
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push(c);
+                    }
+                    if previous == '*' && c == '/' {
+                        break;
+                    }
+                    previous = c;
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Matches only the value assigned to an `endpoint` key: other URLs on the same line, such as
@@ -280,8 +314,12 @@ fn audit_gemini_endpoint(path: &Path) -> Option<DoctorCheck> {
     const LABEL: &str = "gemini_settings";
     const SETTINGS: &str = "~/.gemini/settings.json";
     const KEY: &str = "telemetry.otlpEndpoint";
-    let root = match read_json_object(path, SETTINGS) {
-        Ok(root) => root?,
+    let text = match read_config(path, SETTINGS) {
+        Ok(text) => text?,
+        Err(reason) => return Some(endpoints_not_audited(LABEL, &reason)),
+    };
+    let root = match parse_json_object(&strip_json_comments(&text), SETTINGS) {
+        Ok(root) => root,
         Err(reason) => return Some(endpoints_not_audited(LABEL, &reason)),
     };
     match root.get("telemetry")?.get("otlpEndpoint")? {
@@ -304,9 +342,13 @@ enum ClaudeSettings {
 
 impl ClaudeSettings {
     fn load(path: &Path) -> Self {
-        let mut root = match read_json_object(path, CLAUDE_SETTINGS) {
-            Ok(Some(root)) => root,
+        let text = match read_config(path, CLAUDE_SETTINGS) {
+            Ok(Some(text)) => text,
             Ok(None) => return Self::Absent,
+            Err(reason) => return Self::Unusable(reason),
+        };
+        let mut root = match parse_json_object(&text, CLAUDE_SETTINGS) {
+            Ok(root) => root,
             Err(reason) => return Self::Unusable(reason),
         };
         match root.remove("env") {
@@ -689,6 +731,20 @@ mod tests {
             assert!(!bad.detail.contains("hunter2"));
             assert_eq!(audit("http://[::1]:4318/v1/logs").unwrap().status, "ok");
             assert!(audit(" ").is_none());
+        }
+    }
+
+    #[test]
+    fn strips_comments_only_outside_strings() {
+        for (text, expected) in [
+            (r#"{"u":"http://h/*x*/"}"#, r#"{"u":"http://h/*x*/"}"#),
+            (r#"["a\"//b","c\\"]//d"#, r#"["a\"//b","c\\"]"#),
+            ("// a\n1", "\n1"),
+            ("1/*/ a\n**/2", "1\n 2"),
+            ("1/* unterminated", "1 "),
+            ("1 / 2", "1 / 2"),
+        ] {
+            assert_eq!(strip_json_comments(text), expected);
         }
     }
 
