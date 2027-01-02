@@ -30,6 +30,16 @@
            SSE Live Feed                 `usage`, `digest`, `doctor`)     Metadata & rollups only
 ```
 
+## Reading usage
+
+- T3 v2 sync reads provider bindings and numeric `turnTokenUsage` fields from the local projections. Completed turns count even when usage is unavailable. Partial measurements include only reported values. A zero can mean missing telemetry.
+- For a matching native session ID, OTLP or hook measurements take precedence over T3 for tokens and turns independently across the session. Different IDs stay separate. The daily report groups usage by UTC day and model.
+- Claude Code OTLP counts user prompts. A prompt without a model appears under `unknown` until a token-bearing API request identifies the model on the same UTC day. Tool-loop requests do not add turns. Claude OTLP reports uncached input separately from cache reads and writes. T3 reports its own input total. Do not add cached tokens to that total.
+
+Daily usage reports group Claude Code’s `claudeAgent` and `anthropic` under `anthropic`. T3 retains `provider_instance=claudeAgent` on the session. Matching IDs count once per day and model. Distinct native IDs stay separate even if timestamps and models match, so overlap across different IDs cannot be ruled out.
+
+On the first writable open, sessd repairs missing legacy Claude CLI turns using the first subsequent API model in the same session and UTC day. It leaves existing token totals, session counts and ambiguous days untouched. Read-only MCP access never runs migrations.
+
 ## Quick Start
 
 ### Install

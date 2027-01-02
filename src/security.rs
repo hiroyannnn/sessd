@@ -156,12 +156,33 @@ static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     ]
 });
 
+// Truncation or redaction can turn unrelated session keys into the same identifier.
+pub fn safe_identifier(value: &str) -> Option<String> {
+    (!value.is_empty()
+        && value.len() <= 512
+        && !value.contains(['/', '\\'])
+        && sanitize_short_text(value, 512) == value)
+        .then(|| value.to_owned())
+}
+
+pub fn safe_pr_url(url: &str) -> Option<String> {
+    static PR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+$").unwrap()
+    });
+    (PR.is_match(url) && sanitize_short_text(url, 512) == url).then(|| url.to_owned())
+}
+
+static LOCAL_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[\s(「\x60=:'\x22])(?:~?/[^/\s]|[A-Za-z]:\\)[^\s]*").unwrap()
+});
+
 /// Redacts secrets & PII and truncates to `max_chars` to prevent DB bloat or prompt-injection payloads.
 pub fn sanitize_short_text(input: &str, max_chars: usize) -> String {
     let mut cleaned = input.replace(['\r', '\n', '\t'], " ");
     for re in SECRET_PATTERNS.iter() {
         cleaned = re.replace_all(&cleaned, "[REDACTED]").into_owned();
     }
+    let cleaned = LOCAL_PATH.replace_all(&cleaned, " [PATH]");
     let trimmed = cleaned.trim();
     if trimmed.chars().count() <= max_chars {
         trimmed.to_string()
@@ -248,5 +269,18 @@ mod tests {
         assert!(!out.contains("ghp_"));
         assert!(!out.contains("user@example.com"));
         assert!(out.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn protects_metadata_without_truncating_provider_bindings() {
+        let id = format!("provider-session:{}", "x".repeat(240));
+        assert_eq!(safe_identifier(&id), Some(id));
+        assert!(safe_identifier("/private/tmp/key").is_none());
+        assert!(safe_identifier("ghp_1234567890abcdefghij123456").is_none());
+        assert!(safe_pr_url("https://github.com/org/repo/pull/1?secret=value").is_none());
+        for path in ["/Users/private/code", "~/private/code", r"C:\private\code"] {
+            assert!(!sanitize_short_text(&format!("cwd={path}"), 120).contains("private"));
+        }
+        assert_eq!(sanitize_short_text("fix/path", 80), "fix/path");
     }
 }
