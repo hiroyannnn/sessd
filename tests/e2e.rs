@@ -449,10 +449,10 @@ fn doctor_cli_judges_codex_by_its_endpoint_keys_only() {
     ] {
         for config in [
             format!(
-                r#"exporter = {{ otlp-http = {{ endpoint = "{otlp}", headers = {{ Referer = "{other}" }} }} }}"#
+                r#"otel.exporter = {{ otlp-http = {{ endpoint = "{otlp}", headers = {{ Referer = "{other}" }} }} }}"#
             ),
             format!(
-                r#"exporter = {{ otlp-http = {{ headers = {{ Referer = "{other}" }}, endpoint = '{otlp}' }} }}"#
+                r#"otel.exporter = {{ otlp-http = {{ headers = {{ Referer = "{other}" }}, endpoint = '{otlp}' }} }}"#
             ),
             format!(
                 r#"otel.exporter.otlp-http = {{ "endpoint"="{otlp}", x-endpoint = "{other}" }}"#
@@ -471,7 +471,7 @@ fn doctor_cli_explains_why_loopback_with_credentials_fails() {
     let url = "http://userCanary:pwCanary@127.0.0.1:4318";
     let claude = claude_settings_with("OTEL_EXPORTER_OTLP_ENDPOINT", json!(url));
     let gemini = json!({ "telemetry": { "otlpEndpoint": url } }).to_string();
-    let codex = format!("endpoint = \"{url}\"");
+    let codex = format!("otel.exporter.otlp-http.endpoint = \"{url}\"");
     let shell = json!({ "OTEL_EXPORTER_OTLP_ENDPOINT": url });
     for run in [
         run_doctor_cli(Some(&claude), &Value::Null),
@@ -491,6 +491,81 @@ fn doctor_cli_explains_why_loopback_with_credentials_fails() {
             "{}",
             run.output
         );
+        assert!(!run.output.contains("Canary"), "{}", run.output);
+    }
+}
+
+fn run_doctor_on_codex(config: &str) -> DoctorRun {
+    run_doctor_cli_with(".codex/config.toml", Some(config), &Value::Null)
+}
+
+#[test]
+fn doctor_cli_reads_codex_triple_quoted_endpoints_to_their_end() {
+    for endpoint in [
+        "'''http://userCanary:1234'pw@127.0.0.1:4318/v1/logs'''",
+        "'''http://127.0.0.1:4318'Canary@collector.example.com/v1/logs'''",
+        r#""""http://userCanary:1234"pw@127.0.0.1:4318/v1/logs""""#,
+        r#""""http://127.0.0.1:4318""Canary@collector.example.com""""#,
+        "'''https://collector.example.com:4318/v1/logs'''",
+    ] {
+        let run = run_doctor_on_codex(&format!(
+            "[otel.exporter.otlp-http]\nendpoint = {endpoint}\n"
+        ));
+        assert_eq!(run.status("codex_config"), Some("fail"), "{endpoint}");
+        assert_eq!(run.exit_code, Some(1), "{endpoint}");
+        assert!(!run.output.contains("Canary"), "{}", run.output);
+        assert!(!run.output.contains("1234"), "{}", run.output);
+    }
+}
+
+#[test]
+fn doctor_cli_ignores_codex_endpoints_that_are_not_export_destinations() {
+    for config in [
+        r#"[otel]
+exporter = { otlp-http = { headers = { endpoint = "https://a.example" }, endpoint = "http://127.0.0.1:4318" } }"#,
+        r#"[otel.exporter.otlp-http]
+# endpoint = "https://old.example"
+endpoint = "http://127.0.0.1:4318" # endpoint = "https://old.example"
+[otel.exporter.otlp-http.headers]
+endpoint = "https://a.example"
+[mcp_servers.demo]
+endpoint = "https://a.example""#,
+    ] {
+        let run = run_doctor_on_codex(config);
+        assert_eq!(run.status("codex_config"), Some("ok"), "{config}");
+        assert_eq!(run.exit_code, Some(0), "{config}");
+    }
+}
+
+#[test]
+fn doctor_cli_audits_every_codex_exporter_in_any_table_notation() {
+    for exporter in ["exporter", "trace_exporter", "metrics_exporter"] {
+        for protocol in ["otlp-http", "otlp-grpc"] {
+            for (url, status) in [(EXTERNAL, "fail"), (LOOPBACK, "ok")] {
+                for config in [
+                    format!("[otel.{exporter}.{protocol}]\nendpoint = \"{url}\"\n"),
+                    format!("[otel]\n{exporter} = {{ {protocol} = {{ endpoint = \"{url}\" }} }}\n"),
+                    format!("[otel]\n{exporter}.\"{protocol}\".endpoint = '{url}'\n"),
+                ] {
+                    let run = run_doctor_on_codex(&config);
+                    assert_eq!(run.status("codex_config"), Some(status), "{config}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn doctor_cli_warns_without_quoting_malformed_codex_config() {
+    for config in [
+        "[otel.exporter.otlp-http]\nendpoint = \"http://userCanary:pwCanary@h\n",
+        "[otel.exporter.otlp-http]\nendpoint = '''http://userCanary:pwCanary@h''\n",
+        "[otel.exporter.otlp-http]\nendpoint = http://userCanary:pwCanary@h\n",
+        "[otel.exporter.otlp-http\nendpoint = \"http://userCanary:pwCanary@h\"\n",
+    ] {
+        let run = run_doctor_on_codex(config);
+        assert_eq!(run.status("codex_config"), Some("warn"), "{config}");
+        assert_eq!(run.exit_code, Some(0), "{config}");
         assert!(!run.output.contains("Canary"), "{}", run.output);
     }
 }

@@ -1,12 +1,11 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::LazyLock;
 
-use regex_lite::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use crate::codex_toml::otlp_endpoints;
 use crate::config::{AppConfig, is_valid_hex_token};
 use crate::emit::check_daemon_health;
 use crate::security::{is_loopback_endpoint, sanitize_endpoint_for_display};
@@ -284,17 +283,6 @@ fn strip_json_comments(text: &str) -> String {
     out
 }
 
-/// Matches only the value assigned to an `endpoint` key: other URLs on the same line, such as
-/// `headers` in an inline table, are not export destinations. The URL runs to its closing quote
-/// because stopping earlier would cut `user:pw,x@host` down to `user:pw`.
-static CODEX_ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?i)(?:^|[^a-z0-9_-])endpoint[\x22\x27]?[ \t]*=[ \t]*",
-        r"(?:(?:\x22{3}|\x22)\s*(https?://[^\x22\n]+)|(?:\x27{3}|\x27)\s*(https?://[^\x27\n]+))",
-    ))
-    .unwrap()
-});
-
 fn audit_codex_endpoints(path: &Path) -> Option<DoctorCheck> {
     const LABEL: &str = "codex_config";
     const CONFIG: &str = "~/.codex/config.toml";
@@ -302,9 +290,15 @@ fn audit_codex_endpoints(path: &Path) -> Option<DoctorCheck> {
         Ok(text) => text?,
         Err(reason) => return Some(endpoints_not_audited(LABEL, &reason)),
     };
-    let endpoints: Vec<(&str, &str)> = CODEX_ENDPOINT
-        .captures_iter(&text)
-        .filter_map(|cap| cap.get(1).or_else(|| cap.get(2)))
+    let Some(urls) = otlp_endpoints(&text) else {
+        return Some(endpoints_not_audited(
+            LABEL,
+            &format!("{CONFIG} is not valid TOML"),
+        ));
+    };
+    let endpoints: Vec<(&str, &str)> = urls
+        .iter()
+        .filter(|url| !url.trim().is_empty())
         .map(|url| ("endpoint", url.as_str()))
         .collect();
     judge_endpoints(LABEL, CONFIG, &endpoints)
@@ -771,7 +765,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.toml");
         let audit = |line: &str| {
-            fs::write(&path, line).unwrap();
+            fs::write(&path, format!("[otel.exporter.otlp-http]\n{line}")).unwrap();
             audit_codex_endpoints(&path).unwrap()
         };
         assert_eq!(audit(r#"endpoint = "http://[::1]:4318""#).status, "ok");

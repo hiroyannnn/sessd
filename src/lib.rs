@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+mod codex_toml;
 pub mod config;
 pub mod doctor;
 pub mod emit;
