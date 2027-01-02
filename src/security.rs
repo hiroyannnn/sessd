@@ -1,3 +1,4 @@
+use std::net::Ipv6Addr;
 use std::sync::LazyLock;
 
 use axum::http::HeaderMap;
@@ -71,6 +72,35 @@ pub fn is_allowed_loopback_host(host: &str, port: u16) -> bool {
     allowed.iter().any(|candidate| candidate == &lower)
 }
 
+/// Splits `host[:port]`, rejecting anything that is not a plain host name or IP with a usable port.
+fn split_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    let host_end = if authority.starts_with('[') {
+        authority.find(']')? + 1
+    } else {
+        authority.find(':').unwrap_or(authority.len())
+    };
+    let (host, rest) = authority.split_at(host_end);
+    let host_ok = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(ipv6) => ipv6.parse::<Ipv6Addr>().is_ok(),
+        None => {
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        }
+    };
+    let port = match rest.strip_prefix(':') {
+        // `u16::from_str` alone would accept a leading `+`.
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(p.parse().ok().filter(|port| *port != 0)?)
+        }
+        Some(_) => return None,
+        None if rest.is_empty() => None,
+        None => return None,
+    };
+    host_ok.then_some((host, port))
+}
+
 /// Checks whether a URL string points strictly to a loopback host (for `sessd doctor`).
 /// Requires explicit `http://` or `https://` scheme, no userinfo, and a valid optional port.
 pub fn is_loopback_endpoint(url: &str) -> bool {
@@ -82,40 +112,31 @@ pub fn is_loopback_endpoint(url: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    if let Some(after) = authority.strip_prefix("[::1]") {
-        return after.is_empty()
-            || after
-                .strip_prefix(':')
-                .is_some_and(|p| p.parse::<u16>().is_ok());
-    }
-    let mut parts = authority.split(':');
-    let host = parts.next().unwrap_or("");
-    let port_ok = match parts.next() {
-        None => true,
-        Some(p) => parts.next().is_none() && p.parse::<u16>().is_ok(),
-    };
-    port_ok && (host == "127.0.0.1" || host == "localhost")
+    split_host_port(authority)
+        .is_some_and(|(host, _)| matches!(host, "127.0.0.1" | "localhost" | "[::1]"))
 }
 
 /// Strips credentials (userinfo), path, query, and fragment from a URL before printing diagnostics.
 pub fn sanitize_endpoint_for_display(url: &str) -> String {
+    const INVALID: &str = "[invalid-url]";
     let trimmed = url.trim();
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         ("https://", r)
     } else if let Some(r) = trimmed.strip_prefix("http://") {
         ("http://", r)
     } else {
-        return "[invalid-url]".to_string();
+        return INVALID.to_string();
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    // An unescaped delimiter inside a password leaves part of the userinfo in `authority`.
+    if tail.contains('@') {
+        return INVALID.to_string();
+    }
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    if host_port.is_empty() {
-        "[invalid-url]".to_string()
-    } else {
+    if split_host_port(host_port).is_some() {
         format!("{scheme}{host_port}")
+    } else {
+        INVALID.to_string()
     }
 }
 
@@ -259,6 +280,48 @@ mod tests {
         assert_eq!(
             sanitize_endpoint_for_display("https://user:secret@evil.com:8443/v1/logs?token=abc"),
             "https://evil.com:8443"
+        );
+    }
+
+    #[test]
+    fn accepts_only_decimal_ports_in_range() {
+        for url in [
+            "http://localhost:1",
+            "http://127.0.0.1:65535",
+            "http://[::1]:4318",
+        ] {
+            assert!(is_loopback_endpoint(url), "{url}");
+            assert_eq!(sanitize_endpoint_for_display(url), url);
+        }
+        for url in [
+            "http://localhost:0",
+            "http://localhost:+4318",
+            "http://localhost:65536",
+            "http://localhost:",
+            "http://localhost:4318:1",
+            "http://[::1]:0",
+            "http://[::1]4318",
+            "http://[::1",
+        ] {
+            assert!(!is_loopback_endpoint(url), "{url}");
+            assert_eq!(sanitize_endpoint_for_display(url), "[invalid-url]");
+        }
+    }
+
+    #[test]
+    fn display_url_never_contains_fragments_of_malformed_userinfo() {
+        for url in [
+            "http://userCanary:pwCanary",
+            "http://userCanary:pw/Canary@127.0.0.1:4318",
+            "http://userCanary:1/Canary@127.0.0.1:4318",
+            "http://userCanary:pw?Canary@127.0.0.1:4318",
+            "http://Bearer Canary",
+        ] {
+            assert_eq!(sanitize_endpoint_for_display(url), "[invalid-url]");
+        }
+        assert_eq!(
+            sanitize_endpoint_for_display("http://userCanary:pwCanary,other@evil.example:4318"),
+            "http://evil.example:4318"
         );
     }
 
